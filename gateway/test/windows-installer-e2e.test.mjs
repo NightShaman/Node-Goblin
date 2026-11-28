@@ -107,10 +107,20 @@ test('installed Windows manager pairs through its native GUI as a standard user'
   }, 5000);
   const desktopState = async () => (await desktop('status')).result?.state;
   const dispatch = params => listener.dispatchProcessExec(gatewayId, { cwd: dir, ...params });
-  const outcome = async params => (await dispatch(params)).response.result?.outcome;
+  const outcome = async params => {
+    const { response } = await dispatch(params);
+    assert.equal(response?.ok, true, `Process dispatch failed: ${response?.error?.code || 'missing_response'}`);
+    const result = response.result?.outcome;
+    // The raw gateway protocol puts ok on the response, not process.result.
+    // Validate terminal execution evidence rather than the controller adapter's shape.
+    assert.equal(result?.type, 'process.result', 'Process terminal evidence is missing');
+    assert.equal(result.exitCode, 0, `Process ${params.operationId} did not exit successfully`);
+    assert.equal(result.cancelled, false, `Process ${params.operationId} was cancelled`);
+    assert.equal(result.timedOut, false, `Process ${params.operationId} timed out`);
+    return result;
+  };
   const gatewayPid = async operationId => {
     const result = await outcome({ operationId, executable: node, args: ['-p', 'process.ppid'] });
-    assert.equal(result?.ok, true, 'Could not identify installed gateway process');
     const processId = Number(result.stdout.trim());
     await track(processId, node);
     return processId;
@@ -123,8 +133,7 @@ test('installed Windows manager pairs through its native GUI as a standard user'
     });
     assert.equal(response.result?.outcome?.ok, true, 'Authenticated file write failed');
     const read = await outcome({ operationId: `${label}-read`, commandShell: 'powershell', command: `Get-Content -LiteralPath '${leaf}'` });
-    assert.equal(read?.ok, true, 'Authenticated PowerShell read failed');
-    assert.equal(read.stdout.trim(), label);
+    assert.equal(read.stdout.trim(), label, 'Authenticated PowerShell read did not return the written content');
   };
   const waitAuth = async () => {
     const [event] = await once(listener, 'gatewayAuthenticated', { signal: AbortSignal.timeout(20_000) });
@@ -282,7 +291,6 @@ test('installed Windows manager pairs through its native GUI as a standard user'
         ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
         child.on('spawn', () => { console.log(child.pid); child.unref(); });`],
     });
-    assert.equal(descendant?.ok, true, 'Descendant launcher did not finish');
     const descendantPid = Number(descendant.stdout.trim());
     await track(descendantPid, node);
     assert.equal(await driver.call('exited', { pid: descendantPid }), false, 'Shutdown descendant was never alive');
