@@ -211,6 +211,9 @@ test('installed Windows manager pairs through its native GUI as a standard user'
     assert.match(fixtureId, new RegExp(`^${fixture.child.pid}:\\d+$`));
     await until('Helper did not enumerate the owned fixture', async () => (await desktop('windows')).result?.windows
       .some(window => window.windowId === fixtureId && window.title === 'Node Goblin disposable application'));
+    const wrongOwner = await driver.call('compareCapture', { pid: process.pid, handle: fixtureId.split(':')[1] });
+    assert.equal(wrongOwner.matched, false, 'The capture reference accepted a different process as its owner');
+    assert.equal(wrongOwner.reason, 'fixture_identity_mismatch');
     let comparison;
     await until('JPEG did not match the visible fixture region on the primary display', async () => {
       // WPF ContentRendered and EnumWindows do not establish that the desktop
@@ -228,6 +231,7 @@ test('installed Windows manager pairs through its native GUI as a standard user'
       if (!comparison.matched) t.diagnostic(`Owned fixture capture comparison: ${JSON.stringify(comparison)}`);
       return comparison.matched;
     }, 5000);
+    t.diagnostic(`Owned fixture JPEG verified: ${JSON.stringify(comparison)}`);
     const control = (await desktop('inspect', { windowId: fixtureId })).result?.controls
       .find(item => item.enabled && item.name === 'Write harmless proof');
     assert.ok(control, 'Desktop fixture button was not inspectable');

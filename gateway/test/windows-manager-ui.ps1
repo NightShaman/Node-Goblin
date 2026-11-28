@@ -18,6 +18,17 @@ public static class ManagerTestWindows {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int maximum);
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr window, out int pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int capacity);
+    public static int Owner(IntPtr window) {
+        int pid;
+        return GetWindowThreadProcessId(window, out pid) == 0 ? 0 : pid;
+    }
+    public static string Title(IntPtr window) {
+        var text = new StringBuilder(256);
+        GetWindowText(window, text, text.Capacity);
+        return text.ToString();
+    }
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rectangle rectangle);
     [StructLayout(LayoutKind.Sequential)] struct Rectangle { public int Left, Top, Right, Bottom; }
 
@@ -85,12 +96,19 @@ function Manager-Window($targetPid) {
 function Test-FixtureCapture($request) {
     $handle = [IntPtr][long]$request.handle
     if (-not [ManagerTestWindows]::IsWindowVisible($handle)) { return @{ matched=$false; reason='fixture_not_visible' } }
+    # Establish ownership from the HWND that the fixture published, not UIA's
+    # accessible Name: WPF may derive that name from a window's content rather
+    # than its native title. The production helper also enumerates native titles.
+    $owner = [ManagerTestWindows]::Owner($handle)
+    $title = [ManagerTestWindows]::Title($handle)
+    if ($owner -ne $request.pid -or $title -cne 'Node Goblin disposable application') {
+        return @{ matched=$false; reason='fixture_identity_mismatch'; owner=$owner; title=$title }
+    }
     $element = [Windows.Automation.AutomationElement]::FromHandle($handle)
-    if ($element.Current.ProcessId -ne $request.pid -or
-        $element.Current.Name -cne 'Node Goblin disposable application') { return @{ matched=$false; reason='fixture_identity_mismatch' } }
+    if ($element.Current.ProcessId -ne $request.pid) { return @{ matched=$false; reason='fixture_uia_owner_mismatch' } }
     $rectangle = $element.Current.BoundingRectangle
     $bounds = [Windows.Forms.Screen]::PrimaryScreen.Bounds
-    $diagnostic = @{ matched=$false; reason='fixture_outside_primary';
+    $diagnostic = @{ matched=$false; reason='fixture_outside_primary'; owner=$owner; title=$title; accessibleName=$element.Current.Name;
         primary=@{ left=$bounds.Left; top=$bounds.Top; width=$bounds.Width; height=$bounds.Height };
         fixture=@{ left=$rectangle.Left; top=$rectangle.Top; right=$rectangle.Right; bottom=$rectangle.Bottom } }
     # The helper resizes the primary display. Compare its JPEG against a live
