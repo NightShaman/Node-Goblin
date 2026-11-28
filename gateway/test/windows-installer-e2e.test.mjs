@@ -304,11 +304,14 @@ test('installed Windows manager pairs through its native GUI as a standard user'
 
     const backgroundWorker = await gatewayPid('background-worker');
     // The launcher exits before shutdown, leaving an owned descendant for the
-    // job to reap. A live-request cancellation alone cannot terminate this one.
+    // job to reap. Detach from libuv's parent-lifetime job: unref alone lets the
+    // launcher exit but Windows then kills its non-detached child. This does not
+    // request breakaway from the manager's outer job. A live-request cancellation
+    // alone cannot terminate this descendant after the launcher has completed.
     const descendant = await outcome({
       operationId: 'shutdown-descendant', executable: node,
       args: ['-e', `const child = require('node:child_process').spawn(process.execPath,
-        ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+        ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true, detached: true });
         child.on('spawn', () => { console.log(child.pid); child.unref(); });`],
     });
     const descendantPid = Number(descendant.stdout.trim());
