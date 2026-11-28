@@ -102,8 +102,14 @@ test('installed Windows manager pairs through its native GUI as a standard user'
     owned.delete(processId);
   };
   const desktop = (action, options) => until('Desktop helper remained busy', async () => {
-    const { response } = await listener.dispatchDesktop(gatewayId, { action, ...options });
-    return response.error?.code === 'desktop_busy' ? null : response;
+    try {
+      const { response } = await listener.dispatchDesktop(gatewayId, { action, ...options });
+      return response;
+    } catch (error) {
+      // Protocol errors reject dispatch; they are not successful response data.
+      if (error.code === 'desktop_busy') return null;
+      throw error;
+    }
   }, 5000);
   const desktopState = async () => (await desktop('status')).result?.state;
   const dispatch = params => listener.dispatchProcessExec(gatewayId, { cwd: dir, ...params });
@@ -192,7 +198,7 @@ test('installed Windows manager pairs through its native GUI as a standard user'
     t.diagnostic('NG_WINDOWS_MANAGER_PAIRING_VERIFIED: installed GUI paired and ran PowerShell/files');
 
     assert.equal(await desktopState(), 'desktop_disabled');
-    assert.equal((await desktop('screenshot')).error?.code, 'desktop_disabled');
+    await assert.rejects(() => desktop('screenshot'), { code: 'desktop_disabled' });
     await ui('invoke', enableDesktop);
     await until('Desktop consent did not enable the helper', async () => await desktopState() === 'available', 35_000);
     await expectLabel('Desktop access is enabled for this connection.');
@@ -223,7 +229,7 @@ test('installed Windows manager pairs through its native GUI as a standard user'
     await expectLabel('Desktop access is off. The helper stopped or is unavailable.');
     // After detecting helper exit the manager adapter replaces it with a disabled instance.
     assert.equal(await desktopState(), 'desktop_disabled');
-    assert.equal((await desktop('screenshot')).error?.code, 'desktop_disabled');
+    await assert.rejects(() => desktop('screenshot'), { code: 'desktop_disabled' });
     await writeThenRead('after-desktop-stop');
     t.diagnostic('NG_WINDOWS_MANAGER_DESKTOP_VERIFIED: desktop opt-in, JPEG, owned app invoke and local revocation');
 
@@ -272,7 +278,7 @@ test('installed Windows manager pairs through its native GUI as a standard user'
     assert.equal(pendingPairings, 0, 'Sign-in launch attempted to pair again');
     assert.equal(await visible(), 0, 'Sign-in launch opened the manager window');
     assert.equal(await desktopState(), 'desktop_disabled');
-    assert.equal((await desktop('screenshot')).error?.code, 'desktop_disabled');
+    await assert.rejects(() => desktop('screenshot'), { code: 'desktop_disabled' });
     const replay = (await dispatch(stopProbe)).response.result;
     assert.equal(replay?.replay, true, 'Stopped work was not recorded as a completed operation');
     assert.equal(replay.outcome?.cancelled, true, 'The running operation was not cancelled by Stop gateway');

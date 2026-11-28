@@ -35,10 +35,16 @@ $window.Topmost = $true
 $button = [Windows.Controls.Button]::new()
 $button.Content = 'Write harmless proof'
 [Windows.Automation.AutomationProperties]::SetName($button, 'Write harmless proof')
-$button.Add_Click({ [IO.File]::WriteAllText($Marker, 'invoked in the Windows app') })
+$button.Add_Click({
+  if (-not [IO.File]::Exists($Marker)) {
+    [IO.File]::WriteAllText($Marker + '.tmp', 'invoked in the Windows app')
+    [IO.File]::Move($Marker + '.tmp', $Marker)
+  }
+})
 $window.Content = $button
 $window.Add_ContentRendered({
   $hwnd = [Windows.Interop.WindowInteropHelper]::new($window).Handle
-  [IO.File]::WriteAllText($Ready, ('{0}:{1}' -f $PID, $hwnd.ToInt64()))
+  [IO.File]::WriteAllText($Ready + '.tmp', ('{0}:{1}' -f $PID, $hwnd.ToInt64()))
+  [IO.File]::Move($Ready + '.tmp', $Ready)
 })
 [void]$window.ShowDialog()

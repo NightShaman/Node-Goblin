@@ -129,7 +129,12 @@ function Run-Request($request) {
     switch ($request.action) {
         'ready' { return $true }
         'compareCapture' { return (Test-FixtureCapture $request) }
-        'registry' { return (Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name NodeGoblin -ErrorAction SilentlyContinue) }
+        'registry' {
+            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
+            if (-not $key) { return $null }
+            try { return $key.GetValue('NodeGoblin') }
+            finally { $key.Dispose() }
+        }
         'track' {
             $process = Get-Process -Id $request.pid
             if ($process.SessionId -ne $session -or $process.MainModule.FileName -ine $request.exe) {
