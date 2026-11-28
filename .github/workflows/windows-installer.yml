@@ -1,8 +1,6 @@
 name: Windows installer acceptance
 
 on:
-  push:
-    branches: [fix/windows-installer-20261128]
   pull_request:
     paths: ['gateway/**', 'server/**', '.github/workflows/windows-installer.yml']
   workflow_dispatch:
