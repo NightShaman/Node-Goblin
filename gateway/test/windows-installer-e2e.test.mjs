@@ -211,13 +211,23 @@ test('installed Windows manager pairs through its native GUI as a standard user'
     assert.match(fixtureId, new RegExp(`^${fixture.child.pid}:\\d+$`));
     await until('Helper did not enumerate the owned fixture', async () => (await desktop('windows')).result?.windows
       .some(window => window.windowId === fixtureId && window.title === 'Node Goblin disposable application'));
-    const capture = (await desktop('screenshot')).result;
-    assert.equal(capture?.mimeType, 'image/jpeg');
-    const jpeg = Buffer.from(capture.data, 'base64');
-    assert.ok(jpeg.length > 1024 && jpeg.readUInt16BE(0) === 0xffd8 && jpeg.readUInt16BE(jpeg.length - 2) === 0xffd9,
-      'Desktop helper did not return a JPEG capture');
-    assert.equal(await driver.call('compareCapture', { pid: fixture.child.pid, handle: fixtureId.split(':')[1], jpeg: capture.data }),
-      true, 'JPEG did not match the visible fixture region on the primary display');
+    let comparison;
+    await until('JPEG did not match the visible fixture region on the primary display', async () => {
+      // WPF ContentRendered and EnumWindows do not establish that the desktop
+      // compositor has presented the frame yet. Retry fresh captures, retaining
+      // the same 73-of-81 pixel assertion and reporting owned-region metadata.
+      const capture = (await desktop('screenshot')).result;
+      assert.equal(capture?.mimeType, 'image/jpeg');
+      const jpeg = Buffer.from(capture.data, 'base64');
+      assert.ok(jpeg.length > 1024 && jpeg.readUInt16BE(0) === 0xffd8 && jpeg.readUInt16BE(jpeg.length - 2) === 0xffd9,
+        'Desktop helper did not return a JPEG capture');
+      comparison = await driver.call('compareCapture', {
+        pid: fixture.child.pid, handle: fixtureId.split(':')[1], jpeg: capture.data,
+        width: capture.width, height: capture.height,
+      });
+      if (!comparison.matched) t.diagnostic(`Owned fixture capture comparison: ${JSON.stringify(comparison)}`);
+      return comparison.matched;
+    }, 5000);
     const control = (await desktop('inspect', { windowId: fixtureId })).result?.controls
       .find(item => item.enabled && item.name === 'Write harmless proof');
     assert.ok(control, 'Desktop fixture button was not inspectable');

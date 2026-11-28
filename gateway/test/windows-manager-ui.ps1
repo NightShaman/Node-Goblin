@@ -12,6 +12,7 @@ using System.Text;
 using Accessibility;
 
 public static class ManagerTestWindows {
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     delegate bool EnumWindow(IntPtr window, IntPtr parameter);
     [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumWindow callback, IntPtr parameter);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int maximum);
@@ -61,6 +62,9 @@ public static class ManagerTestWindows {
     public static void Activate(IntPtr hwnd) { Client(hwnd).accDoDefaultAction(0); }
 }
 '@
+# Match the capture helper's physical-pixel coordinate space before any Screen
+# or UIA queries. The borrowed standard-user session may use display scaling.
+$null = [ManagerTestWindows]::SetProcessDPIAware()
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
@@ -80,12 +84,15 @@ function Manager-Window($targetPid) {
 
 function Test-FixtureCapture($request) {
     $handle = [IntPtr][long]$request.handle
-    if (-not [ManagerTestWindows]::IsWindowVisible($handle)) { return $false }
+    if (-not [ManagerTestWindows]::IsWindowVisible($handle)) { return @{ matched=$false; reason='fixture_not_visible' } }
     $element = [Windows.Automation.AutomationElement]::FromHandle($handle)
     if ($element.Current.ProcessId -ne $request.pid -or
-        $element.Current.Name -cne 'Node Goblin disposable application') { return $false }
+        $element.Current.Name -cne 'Node Goblin disposable application') { return @{ matched=$false; reason='fixture_identity_mismatch' } }
     $rectangle = $element.Current.BoundingRectangle
     $bounds = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $diagnostic = @{ matched=$false; reason='fixture_outside_primary';
+        primary=@{ left=$bounds.Left; top=$bounds.Top; width=$bounds.Width; height=$bounds.Height };
+        fixture=@{ left=$rectangle.Left; top=$rectangle.Top; right=$rectangle.Right; bottom=$rectangle.Bottom } }
     # The helper resizes the primary display. Compare its JPEG against a live
     # reference in the fixture's region, allowing for lossy JPEG encoding.
     $left = [int][Math]::Ceiling($rectangle.Left) + 8
@@ -94,11 +101,15 @@ function Test-FixtureCapture($request) {
     $bottom = [int][Math]::Floor($rectangle.Bottom) - 8
     if ($left -lt $bounds.Left -or $top -lt $bounds.Top -or
         $right -ge $bounds.Right -or $bottom -ge $bounds.Bottom -or
-        $right -le $left -or $bottom -le $top) { return $false }
+        $right -le $left -or $bottom -le $top) { return $diagnostic }
     $stream = [IO.MemoryStream]::new([Convert]::FromBase64String($request.jpeg))
     try {
         $jpeg = [Drawing.Bitmap]::new($stream)
         try {
+            $diagnostic.jpegWidth = $jpeg.Width; $diagnostic.jpegHeight = $jpeg.Height
+            if ($jpeg.Width -ne $request.width -or $jpeg.Height -ne $request.height) {
+                $diagnostic.reason = 'capture_dimensions_mismatch'; return $diagnostic
+            }
             $local = [Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
             try {
                 $graphics = [Drawing.Graphics]::FromImage($local)
@@ -118,7 +129,10 @@ function Test-FixtureCapture($request) {
                                 [Math]::Abs([int]$actual.B - [int]$expected.B) -le 32) { $matches++ }
                         }
                     }
-                    return ($matches -ge 73)
+                    $diagnostic.matched = ($matches -ge 73)
+                    $diagnostic.reason = 'pixels_compared'
+                    $diagnostic.matches = $matches; $diagnostic.samples = 81
+                    return $diagnostic
                 } finally { $scaled.Dispose() }
             } finally { $local.Dispose() }
         } finally { $jpeg.Dispose() }
