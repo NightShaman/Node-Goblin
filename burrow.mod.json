@@ -3,6 +3,7 @@
   "name": "Node Goblin",
   "version": "2026.11.29",
   "system": true,
+  "updateStrategy": "stop-before-start",
   "managedSkills": [
     {
       "id": "node-goblin-operations",

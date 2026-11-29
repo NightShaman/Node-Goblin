@@ -39,6 +39,17 @@ Protect logs before sharing them. Pairing logs contain pairing codes; process re
 
 ## Controller activation readiness
 
+Node Goblin declares `updateStrategy: stop-before-start` for its controller Mod.
+With a Core version supporting that declaration, an idle update closes the old
+controller child/listener before starting the replacement. Hosts briefly
+reconnect using their saved trust; there is no certificate rotation, re-pairing,
+or Mini Node installer update required. Active Core operations reject the
+update as busy rather than interrupting them. If candidate startup fails, Core's
+normal distribution compensation restores and reactivates the previous version.
+The failed update remains failed even when recovery succeeds. Older Core does
+not implement this declaration; install the companion Core handoff repair first.
+
+
 When the controller is enabled, mod `activate()` waits for the listener's `listening` event before registering execution providers or routes. `createControllerService()` remains inspectable during startup; callers using it directly must await `service.ready()`. Disabled controllers become ready without binding. Injected legacy services without `ready()` retain their existing activation behavior.
 
 Startup listener errors, a close before readiness, or a 10-second bind timeout reject activation after listener cleanup. Readiness errors contain a fixed `code` (`controller_listener_start_failed`, `controller_listener_start_timeout`, `controller_listener_closed`, or a controller TLS setup category). A recognized OS error is retained separately as `reason`, such as `EADDRINUSE` or `EACCES`; arbitrary exception messages and properties are discarded. Controller state and listener logs expose these same safe diagnostics. Process/filesystem dispatch preserves controller failure categories rather than reporting `gateway_dispatch_failed`.
