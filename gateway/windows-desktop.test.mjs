@@ -100,3 +100,19 @@ test('startup is bounded and Stop or late readiness never restores consent', asy
   assert.equal(invalid.child.stopped, true);
   assert.deepEqual(await invalid.desktop.execute(status), { available: false, state: 'desktop_response_invalid' });
 });
+
+
+test('desktop reports safe controller startup categories without arbitrary exception content', async () => {
+  for (const code of ['controller_listener_start_failed', 'controller_listener_start_timeout', 'controller_listener_closed', 'controller_tls_generation_failed']) {
+    let spec;
+    registerDesktopTool({ register(value) { spec = value; } }, { dispatchDesktop() {
+      throw Object.assign(new Error('private exception'), { code, reason: 'private reason' });
+    } });
+    const result = await spec.handler({ targetId: 'host', action: 'status' });
+    assert.deepEqual(JSON.parse(result.content[0].text), { targetId: 'host', connected: false, available: false, state: code });
+    const failure = await spec.handler({ targetId: 'host', action: 'screenshot' });
+    assert.equal(failure.isError, true);
+    assert.deepEqual(JSON.parse(failure.content[0].text), { error: code });
+    assert.equal(JSON.stringify([result, failure]).includes('private'), false);
+  }
+});

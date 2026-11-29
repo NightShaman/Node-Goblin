@@ -37,6 +37,14 @@ Protect logs before sharing them. Pairing logs contain pairing codes; process re
 | Empty/incomplete filesystem results | Bounds, skipped entries, warnings, permissions | Report the searched scope; enlarge only the necessary bounds |
 | Version in UI differs from release file | Runtime `hello` identity vs manifest/VERSION | Verify installed files and release SHA separately |
 
+## Controller activation readiness
+
+When the controller is enabled, mod `activate()` waits for the listener's `listening` event before registering execution providers or routes. `createControllerService()` remains inspectable during startup; callers using it directly must await `service.ready()`. Disabled controllers become ready without binding. Injected legacy services without `ready()` retain their existing activation behavior.
+
+Startup listener errors, a close before readiness, or a 10-second bind timeout reject activation after listener cleanup. Readiness errors contain a fixed `code` (`controller_listener_start_failed`, `controller_listener_start_timeout`, `controller_listener_closed`, or a controller TLS setup category). A recognized OS error is retained separately as `reason`, such as `EADDRINUSE` or `EACCES`; arbitrary exception messages and properties are discarded. Controller state and listener logs expose these same safe diagnostics. Process/filesystem dispatch preserves controller failure categories rather than reporting `gateway_dispatch_failed`.
+
+`EADDRINUSE` means another listener owns the configured address/port. Investigate the owning process and the update handoff; Node Goblin does not retry the collision automatically. Closing or failing a service is terminal: a late bind event cannot revive it. After resolving the cause, create a new service through normal activation. TLS, trust, pairing, host, and port protocols are unchanged.
+
 ## Find retained operation metadata
 
 Open **Archive → MODS → Node Goblin** for the controller's retained operation window. Use the Archive date selector (or All dates), a gateway ID, and metadata search; select a record for timing, lifecycle, replay and reconnect hints. The date matches the operation start in your browser's IANA timezone. **Load more** pages through currently retained matches; **Refresh** starts the view again. Controller, pairing and assignment configuration stays in Settings.

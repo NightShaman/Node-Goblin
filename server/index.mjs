@@ -1,3 +1,4 @@
+import { SAFE_CONTROLLER_ERRORS, SAFE_CONTROLLER_REASONS, controllerError } from './controller-errors.mjs';
 import { registerDesktopTool } from './desktop-tool.mjs';
 import { boundedPending } from '../gateway/lib/pairing.mjs';
 import { normalizePrivateTelemetryConfiguration } from '../gateway/lib/telemetry-configuration.mjs';
@@ -183,19 +184,21 @@ function safeTelemetryDispatch(value, code) {
 
 // Keep documented operational categories while discarding arbitrary exception text.
 const SAFE_GATEWAY_DISPATCH_ERRORS = new Set([
+  ...SAFE_CONTROLLER_ERRORS,
   'gateway_not_connected', 'gateway_not_ready', 'gateway_disconnected', 'gateway_dispatch_failed',
   'operation_id_conflict', 'operation_in_progress', 'protected_redelivery_forbidden', 'protected_delivery_binding_invalid',
 ]);
 function safeTelemetryDispatchError(error) {
   const candidate = error?.code || error?.message;
   const code = SAFE_GATEWAY_DISPATCH_ERRORS.has(candidate) ? candidate : 'gateway_dispatch_failed';
-  return Object.assign(new Error(code), { code });
+  return controllerError(code, SAFE_CONTROLLER_ERRORS.has(code) ? error?.reason : undefined);
 }
 
 function serviceError(error) {
-  const code = error?.code || 'gateway_dispatch_failed';
-  const statusCode = code === 'gateway_not_connected' || code === 'gateway_not_ready' || code === 'gateway_disconnected' ? 503 : 400;
-  return problem(code, statusCode);
+  const safe = safeTelemetryDispatchError(error);
+  const code = safe.code;
+  const statusCode = SAFE_CONTROLLER_ERRORS.has(code) || code === 'gateway_not_connected' || code === 'gateway_not_ready' || code === 'gateway_disconnected' ? 503 : 400;
+  return Object.assign(problem(code, statusCode), { code, ...(safe.reason ? { reason: safe.reason } : {}) });
 }
 
 function dispatchError(envelope) {
@@ -411,7 +414,7 @@ export function createProcessController(service, { logger = console, operationSt
 }
 
 /** Controller listener lifecycle kept separate from HTTP route registration for testability and future host cleanup support. */
-export async function createControllerService({ settings, secrets, listenerFactory = (options) => new GatewayControllerListener(options), logger = console } = {}) {
+export async function createControllerService({ settings, secrets, listenerFactory = (options) => new GatewayControllerListener(options), logger = console, startupTimeoutMs = 10_000 } = {}) {
   const config = await storedControllerConfig(settings);
   const records = await gatewayRecords(settings, secrets);
   let pairingIdentity; const savedPairingIdentity = await secrets?.get?.('controller.pairing.identity');
@@ -455,28 +458,59 @@ export async function createControllerService({ settings, secrets, listenerFacto
   const tlsConfigured = { key: Boolean(key), cert: Boolean(cert), ca: Boolean(ca) };
   let listener = null;
   let listening = false;
+  let closed = false;
+  let startReason;
+  let settled = false;
+  let timer;
+  let closePromise;
+  let resolveReady, rejectReady;
+  const readiness = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+  // Service creation remains inspectable without awaiting readiness.
+  void readiness.catch(() => {});
+  const settle = (error) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    if (error) rejectReady(error); else resolveReady();
+  };
+  const closeListener = () => {
+    closed = true;
+    listening = false;
+    if (!closePromise) closePromise = Promise.resolve().then(() => listener?.close());
+    return closePromise;
+  };
+  const fail = (code, error) => {
+    if (closed) return;
+    startError = code;
+    startReason = SAFE_CONTROLLER_REASONS.has(error?.code) ? error.code : undefined;
+    const safe = controllerError(code, startReason);
+    logger.error?.(`Node Goblin controller listener failed: ${code}${startReason ? ` reason=${startReason}` : ''}`);
+    // Reject only once cleanup has completed; discard arbitrary cleanup errors.
+    void closeListener().catch(() => {}).then(() => settle(safe));
+  };
   let telemetryConfiguration = { enabled: false, endpoint: '' };
-  if (config.enabled && !startError) {
-    if (!key || !cert) startError = 'controller_tls_credentials_missing';
-    else {
-      try {
-        listener = listenerFactory({ gateways: records, pairings: await pendingPairings(settings), pairingIdentity, serverOptions: { key, cert, ...(ca ? { ca } : {}) } });
-        listener.on?.('listening', () => { listening = true; startError = null; });
-        listener.on?.('listenerError', () => {
-          listening = false;
-          startError = 'controller_listener_start_failed';
-          logger.error?.('Node Goblin controller listener failed: controller_listener_start_failed');
-        });
-        listener.on?.('close', () => { listening = false; });
-        listener.listen(config.port, config.host);
-      } catch (error) {
+  if (!config.enabled) settle();
+  else if (startError) fail(startError);
+  else if (!key || !cert) fail('controller_tls_credentials_missing');
+  else {
+    try {
+      listener = listenerFactory({ gateways: records, pairings: await pendingPairings(settings), pairingIdentity, serverOptions: { key, cert, ...(ca ? { ca } : {}) } });
+      listener.on?.('listening', () => {
+        if (closed) { void Promise.resolve().then(() => listener.close()).catch(() => {}); return; }
+        listening = true;
+        settle();
+      });
+      listener.on?.('listenerError', (error) => fail('controller_listener_start_failed', error));
+      listener.on?.('close', () => {
         listening = false;
-        startError = 'controller_listener_start_failed';
-        logger.error?.('Node Goblin controller listener failed: controller_listener_start_failed');
-      }
-    }
+        if (!closed) fail('controller_listener_closed');
+      });
+      timer = setTimeout(() => fail('controller_listener_start_timeout'), Math.max(1, Number(startupTimeoutMs) || 10_000));
+      timer.unref?.();
+      listener.listen(config.port, config.host);
+    } catch (error) { fail('controller_listener_start_failed', error); }
   }
-  const state = () => ({ enabled: config.enabled, host: config.host, port: config.port, running: listening, tls: { configured: tlsConfigured.key && tlsConfigured.cert, ready: listening && tlsConfigured.key && tlsConfigured.cert, keyConfigured: tlsConfigured.key, certConfigured: tlsConfigured.cert, caConfigured: tlsConfigured.ca, ...(tlsMetadata ? { source: tlsMetadata.source || 'configured', createdAt: tlsMetadata.createdAt || null, expiresAt: tlsMetadata.expiresAt || null, rotateAfter: tlsMetadata.rotateAfter || null, host: tlsMetadata.host || null } : {}) }, ...(startError ? { error: startError } : {}) });
+  const state = () => ({ enabled: config.enabled, host: config.host, port: config.port, running: listening, tls: { configured: tlsConfigured.key && tlsConfigured.cert, ready: listening && tlsConfigured.key && tlsConfigured.cert, keyConfigured: tlsConfigured.key, certConfigured: tlsConfigured.cert, caConfigured: tlsConfigured.ca, ...(tlsMetadata ? { source: tlsMetadata.source || 'configured', createdAt: tlsMetadata.createdAt || null, expiresAt: tlsMetadata.expiresAt || null, rotateAfter: tlsMetadata.rotateAfter || null, host: tlsMetadata.host || null } : {}) }, ...(startError ? { error: startError, ...(startReason ? { reason: startReason } : {}) } : {}) });
   // One owner for every trust read/modify/write, including pending event writes.
   // A durable intent blocks interrupted identities on restart until an explicit
   // new mutation succeeds. Never recover uncertain trust by admitting it.
@@ -518,6 +552,14 @@ export async function createControllerService({ settings, secrets, listenerFacto
   });
   return Object.freeze({
     state,
+    ready: async () => {
+      if (!settled) timer?.ref?.();
+      await readiness;
+      if (closed) {
+        await closePromise?.catch(() => {});
+        throw controllerError(startError || 'controller_listener_closed', startReason);
+      }
+    },
     listPendingPairings: async () => listener?.listPending?.() ?? await pendingPairings(settings),
     approvePairing(gatewayId) {
       const token = generation(gatewayId);
@@ -601,23 +643,23 @@ export async function createControllerService({ settings, secrets, listenerFacto
     listOperationActivity: (options) => listener?.listOperationActivity?.(options) ?? [],
     snapshotOperationActivity: () => listener?.snapshotOperationActivity?.() ?? { available: false, maxEntries: null, operations: [] },
     async dispatchCodex(gatewayId, method, params) {
-      if (!listening) throw new Error('controller_not_running');
+      if (!listening) throw controllerError(startError || 'controller_not_running', startReason);
       return listener.dispatchCodex(gatewayId, method, params);
     },
     async dispatchDesktop(gatewayId, params) {
-      if (!listening) throw new Error('controller_not_running');
+      if (!listening) throw controllerError(startError || 'controller_not_running', startReason);
       return listener.dispatchDesktop(gatewayId, params);
     },
     async dispatchProcessExec(gatewayId, params) {
-      if (!listening) throw Object.assign(new Error(startError || 'controller_not_running'), { code: startError || 'controller_not_running' });
+      if (!listening) throw controllerError(startError || 'controller_not_running', startReason);
       return redact(await listener.dispatchProcessExec(gatewayId, params), [...secretValues]);
     },
     async dispatchFilesystem(gatewayId, params) {
-      if (!listening) throw Object.assign(new Error(startError || 'controller_not_running'), { code: startError || 'controller_not_running' });
+      if (!listening) throw controllerError(startError || 'controller_not_running', startReason);
       return redact(await listener.dispatchFilesystem(gatewayId, params), [...secretValues]);
     },
     async dispatchCancel(gatewayId, operationId) {
-      if (!listening) throw Object.assign(new Error(startError || 'controller_not_running'), { code: startError || 'controller_not_running' });
+      if (!listening) throw controllerError(startError || 'controller_not_running', startReason);
       return redact(await listener.dispatchCancel(gatewayId, operationId), [...secretValues]);
     },
     async configureTelemetry(configuration) {
@@ -638,12 +680,21 @@ export async function createControllerService({ settings, secrets, listenerFacto
         return removed;
       });
     },
-    close: () => { listening = false; return listener?.close(); },
+    close: async () => {
+      if (!settled && !startError) startError = 'controller_listener_closed';
+      try { await closeListener(); }
+      finally { settle(controllerError(startError || 'controller_listener_closed', startReason)); }
+    },
   });
 }
 
 export async function activate({ api, settings, secrets, logger, processExecution, controllerService, listenerFactory, tools } = {}) {
   const service = controllerService ?? await createControllerService({ settings, secrets, listenerFactory, logger });
+  try { await service.ready?.(); }
+  catch (error) {
+    try { await service.close(); } catch {}
+    throw safeTelemetryDispatchError(error);
+  }
   registerDesktopTool(tools, service);
   const operationStore = createOperationCorrelationStore(settings);
   const unregisterController = processExecution?.registerController ? processExecution.registerController(Object.freeze({

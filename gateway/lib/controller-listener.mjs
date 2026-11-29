@@ -290,7 +290,11 @@ export class GatewayControllerListener extends EventEmitter {
     this.server = tlsServer({ handshakeTimeout: this.handshakeTimeoutMs, ...serverOptions }, (socket) => this.onSocket(socket));
     this.server.on('connection', (socket) => this.trackSocket(socket));
     this.server.on('tlsClientError', (error, socket) => this.emit('tlsClientError', { error, socket }));
-    this.server.on('listening', () => this.emit('listening'));
+    this.server.on('listening', () => {
+      // DNS/bind completion can arrive after close during startup.
+      if (this.closing) { this.server.close(() => {}); return; }
+      this.emit('listening');
+    });
     this.server.on('close', () => this.emit('close'));
     this.server.on('error', (error) => this.emit('listenerError', error));
   }

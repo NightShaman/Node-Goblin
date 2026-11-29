@@ -1,3 +1,4 @@
+import net from 'node:net';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import assert from 'node:assert/strict';
@@ -180,7 +181,7 @@ test('controller service starts only from encrypted secrets, never exposes them,
     },
   });
   assert.deepEqual(service.state(), { enabled: true, host: '127.0.0.1', port: 7443, running: true, tls: { configured: true, ready: true, keyConfigured: true, certConfigured: true, caConfigured: false, source: 'configured', createdAt: null, expiresAt: null, rotateAfter: null, host: null } }); assert.equal(options.gateways[0].secret, 'shared-secret'); assert.equal(JSON.stringify(service.state()).includes('secret'), false);
-  assert.equal(JSON.stringify(await service.dispatchProcessExec('host-1', { operationId: 'op-1' })).includes('shared-secret'), false); service.close(); assert.equal(closed, true);
+  assert.equal(JSON.stringify(await service.dispatchProcessExec('host-1', { operationId: 'op-1' })).includes('shared-secret'), false); await service.close(); assert.equal(closed, true);
 });
 
 test('operation correlation survives controller recreation and permits identical replay only', async () => {
@@ -421,21 +422,93 @@ test('filesystem cancellation after dispatch targets the owning operation', asyn
   await pending;
 });
 
-test('controller readiness follows listening, async error, close and subsequent listen', async () => {
+function startupHarness() {
   const value = harness();
-  value.settings.set('controller', { enabled: true });
-  value.secrets.set('controller.tls.key', 'key'); value.secrets.set('controller.tls.cert', 'cert');
-  const listener = Object.assign(new EventEmitter(), { listen() {}, close() { this.emit('close'); } });
-  const service = await createControllerService({ settings: value.settings, secrets: value.secrets, listenerFactory: () => listener, logger: { error() {} } });
-  assert.equal(service.state().running, false); assert.equal(service.state().tls.ready, false);
-  listener.emit('listenerError', Object.assign(new Error('sensitive detail'), { code: 'EADDRINUSE' }));
-  assert.equal(service.state().running, false); assert.equal(service.state().error, 'controller_listener_start_failed');
-  assert.equal(JSON.stringify(service.state()).includes('sensitive'), false);
-  await assert.rejects(service.dispatchProcessExec('gw', {}), /controller_listener_start_failed/);
-  listener.emit('listening'); assert.equal(service.state().running, true); assert.equal(service.state().tls.ready, true); assert.equal(service.state().error, undefined);
-  listener.emit('close'); assert.equal(service.state().running, false); assert.equal(service.state().tls.ready, false);
-  listener.emit('listening'); assert.equal(service.state().running, true);
-  service.close(); assert.equal(service.state().running, false);
+  value.values.set('controller', { enabled: true });
+  value.secretValues.set('controller.tls.key', 'key');
+  value.secretValues.set('controller.tls.cert', 'cert');
+  return value;
+}
+
+test('activation waits for listener readiness before registering providers or routes', async () => {
+  const value = startupHarness();
+  const listener = Object.assign(new EventEmitter(), { listen() {}, close() {} });
+  const service = await createControllerService({ ...value, listenerFactory: () => listener });
+  let registered = false, activated = false;
+  const pending = activate({ ...value, controllerService: service, processExecution: {
+    registerController() { registered = true; return () => {}; },
+  } }).then(result => { activated = true; return result; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(activated, false); assert.equal(registered, false); assert.equal(value.routes.size, 0);
+  listener.emit('listening');
+  const lifecycle = await pending;
+  assert.equal(registered, true); assert.equal(service.state().tls.ready, true);
+  await lifecycle.close();
+  await assert.rejects(service.ready(), { code: 'controller_listener_closed' });
+});
+
+test('async bind failure rejects activation after cleanup with safe OS reason and no late revival', async () => {
+  const value = startupHarness(); const logs = []; let cleaned = false, finishCleanup;
+  const listener = Object.assign(new EventEmitter(), { listen() {}, close() {
+    return new Promise(resolve => { finishCleanup = () => { cleaned = true; resolve(); }; });
+  } });
+  const service = await createControllerService({ ...value, listenerFactory: () => listener, logger: { error: message => logs.push(message) } });
+  const pending = activate({ ...value, controllerService: service });
+  listener.emit('listenerError', Object.assign(new Error('secret exception'), { code: 'EADDRINUSE', secret: 'secret payload' }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(cleaned, false); assert.equal(value.routes.size, 0);
+  finishCleanup();
+  await assert.rejects(pending, error => error.code === 'controller_listener_start_failed' && error.reason === 'EADDRINUSE'
+    && error.message === error.code && !JSON.stringify(error).includes('secret'));
+  assert.equal(cleaned, true); assert.equal(service.state().reason, 'EADDRINUSE');
+  assert.equal(JSON.stringify(logs).includes('secret'), false); assert.match(logs[0], /EADDRINUSE/);
+  listener.emit('listening'); assert.equal(service.state().running, false);
+  const controller = createProcessController(service);
+  for (const kind of ['process', 'filesystem']) {
+    const request = kind === 'process' ? { process: { command: 'true' } } : { operation: { tool: 'files_inspect', arguments: { path: '/' } } };
+    await assert.rejects(controller[kind === 'process' ? 'executeProcess' : 'executeNativeFilesystem']({ operationId: kind, targetId: 'host', ...request }),
+      { code: 'controller_listener_start_failed', reason: 'EADDRINUSE' });
+  }
+});
+
+for (const mode of ['timeout', 'close', 'server-close', 'throw']) {
+  test(`startup ${mode} rejects readiness, cleans up, and cannot revive`, async () => {
+    const value = startupHarness(); let closes = 0;
+    const listener = Object.assign(new EventEmitter(), { listen() {
+      if (mode === 'throw') throw Object.assign(new Error('private-key'), { code: 'private-code' });
+    }, close() { closes++; } });
+    const logs = [];
+    const service = await createControllerService({ ...value, listenerFactory: () => listener, startupTimeoutMs: 10, logger: { error: message => logs.push(message) } });
+    const expected = mode === 'timeout' ? 'controller_listener_start_timeout' : mode === 'throw' ? 'controller_listener_start_failed' : 'controller_listener_closed';
+    const rejected = assert.rejects(service.ready(), error => error.code === expected && error.reason === undefined && error.message === expected);
+    if (mode === 'close') await service.close();
+    if (mode === 'server-close') listener.emit('close');
+    await rejected; assert.equal(closes, 1);
+    listener.emit('listening'); assert.equal(service.state().running, false);
+    await service.close();
+    assert.equal(JSON.stringify(logs).includes('private'), false);
+  });
+}
+
+test('real loopback occupied port rejects activation; released port becomes ready', async t => {
+  const occupied = net.createServer();
+  await new Promise((resolve, reject) => { occupied.once('error', reject); occupied.listen(0, '127.0.0.1', resolve); });
+  t.after(() => new Promise(resolve => occupied.close(resolve)));
+  const value = harness();
+  value.values.set('controller', { enabled: true, host: '127.0.0.1', port: occupied.address().port });
+  // Default service generates real TLS credentials in the in-memory secret store.
+  const logs = [];
+  const service = await createControllerService({ ...value, logger: { error: message => logs.push(message) } });
+  t.after(() => service.close());
+  await assert.rejects(activate({ ...value, controllerService: service }), { code: 'controller_listener_start_failed', reason: 'EADDRINUSE' });
+  assert.equal(value.routes.size, 0); assert.equal(service.state().running, false);
+  assert.match(logs[0], /EADDRINUSE/);
+  await new Promise(resolve => occupied.close(resolve));
+  const replacement = await createControllerService(value);
+  t.after(() => replacement.close());
+  const lifecycle = await activate({ ...value, controllerService: replacement });
+  assert.equal(replacement.state().running, true);
+  await lifecycle.close();
 });
 
 test('terminal correlation retention bounds history without pruning unresolved operations', async () => {
@@ -830,4 +903,29 @@ test('registered execution provider exposes listHosts and preserves exact advert
   try { assert.deepEqual(await controller.listHosts(), expected); }
   finally { await lifecycle.close(); }
   await assert.rejects(createProcessController({dispatchProcessExec(){},dispatchCancel(){}}).listHosts(), /remote_host_listing_unsupported/);
+});
+
+
+test('disabled controller activates without binding and preserves controller dispatch errors', async () => {
+  const value = harness();
+  const service = await createControllerService({ ...value, listenerFactory() { throw new Error('must not bind'); } });
+  await service.ready();
+  const lifecycle = await activate({ ...value, controllerService: service });
+  assert.equal(service.state().enabled, false);
+  assert.equal(service.state().running, false);
+  await assert.rejects(createProcessController(service).executeProcess({ operationId: 'disabled', targetId: 'host', process: { command: 'true' } }),
+    { code: 'controller_not_running' });
+  await assert.rejects(value.routes.get('POST /gateways/:gatewayId/operations/:operationId/cancel')({ params: { gatewayId: 'host', operationId: 'disabled' } }),
+    { code: 'controller_not_running', statusCode: 503 });
+  await lifecycle.close();
+});
+
+test('controller dispatch sanitizer retains fixed categories and rejects arbitrary reasons', async () => {
+  for (const code of ['controller_listener_start_failed', 'controller_listener_start_timeout', 'controller_listener_closed', 'controller_tls_generation_failed', 'controller_tls_credentials_missing']) {
+    const controller = createProcessController({ dispatchCancel() {}, dispatchProcessExec() {
+      throw Object.assign(new Error('secret exception'), { code, reason: 'secret reason', payload: 'secret payload' });
+    } });
+    await assert.rejects(controller.executeProcess({ operationId: code, targetId: 'host', process: { command: 'true' } }), error =>
+      error.code === code && error.message === code && error.reason === undefined && !JSON.stringify(error).includes('secret'));
+  }
 });

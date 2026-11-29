@@ -1,9 +1,10 @@
+import { SAFE_CONTROLLER_ERRORS } from './controller-errors.mjs';
 import { desktopErrorCodes, desktopRequest, SCREENSHOT_BYTES } from '../gateway/lib/windows-desktop.mjs';
 
 const name = 'node_goblin_desktop';
 const text = result => ({ content: [{ type: 'text', text: JSON.stringify(result) }] });
 const failure = error => ({ ...text({ error }), isError: true });
-const connErrors = new Set(['controller_not_running', 'gateway_not_connected', 'gateway_not_ready', 'gateway_disconnected', 'unknown_method']);
+const connErrors = new Set([...SAFE_CONTROLLER_ERRORS, 'gateway_not_connected', 'gateway_not_ready', 'gateway_disconnected', 'unknown_method']);
 
 export function registerDesktopTool(tools, service) {
   tools?.register({ name, availability: 'grant-required',

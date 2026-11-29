@@ -393,3 +393,18 @@ test('failed configuration reports gateway identity and allowlisted reason witho
     assert.deepEqual(await pending, { configured: 1, succeeded: 0, failed: 1, failures: [{ gatewayId: 'gateway-1', reason: 'gateway_configuration_failed' }] });
   } finally { listener.close(); }
 });
+
+
+test('close during startup suppresses late listening and closes the late bind', async () => {
+  const { listener, server } = listenerFixture();
+  let ready = false, closes = 0;
+  server.close = callback => { closes++; callback?.(Object.assign(new Error('not running'), { code: 'ERR_SERVER_NOT_RUNNING' })); };
+  listener.on('listening', () => { ready = true; });
+  listener.listen(7443, 'localhost');
+  await listener.close();
+  server.emit('listening');
+  assert.equal(ready, false);
+  assert.equal(closes, 2);
+  await listener.close();
+  assert.equal(closes, 2);
+});
