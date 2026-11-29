@@ -233,3 +233,78 @@ for (const operation of ['approve', 'reject']) {
     } finally { globalThis.fetch = original; }
   });
 }
+
+const localExecution = { id: 'default', kind: 'local', workspaceRoot: '/mnt/local' };
+const windowsExecution = { id: 'Laptop.build', kind: 'remote', providerId: 'node-goblin', targetId: 'Laptop', workspaceRoot: String.raw`D:\Work\Agents` };
+const foreignExecution = { id: 'elsewhere', kind: 'remote', providerId: 'other-provider', targetId: 'Workstation', workspaceRoot: '/outside' };
+const assignmentGroups = async (agent, gateways, live = []) => (await createSettingsContribution({
+  agents: [agent],
+  api: async path => path === '/gateway-trust' ? { gateways } : path === '/gateways' ? { gateways: live } : {},
+})).sections.find(section => section.id === 'assignments').items[0];
+const agentWithExecution = (targets, id = 'default') => ({ id: 'smatchet.main', executionTargets: targets, defaultExecutionTargetId: id });
+
+test('multi-host inventory shows the real default, preserves offline/foreign assignments, and offers only unassigned configured hosts', async () => {
+  const item = await assignmentGroups(agentWithExecution([localExecution, windowsExecution, foreignExecution], windowsExecution.id), [
+    { gatewayId: 'Laptop', approved: true }, { gatewayId: 'Hatchet', approved: true }, { gatewayId: 'Revoked', revoked: true },
+  ], [{ gatewayId: 'Revoked', connected: true }]);
+  assert.equal(item.meta, 'Default: Laptop · 3 hosts');
+  const [local, windows, foreign, add] = item.formGroups;
+  assert.equal(local.label, 'Local controller');
+  assert.equal(windows.meta, 'Default · Disconnected');
+  assert.equal(windows.fields[0].value, windowsExecution.workspaceRoot);
+  assert.deepEqual(windows.actions.map(action => action.label), ['Save workspace']);
+  assert.deepEqual(foreign.actions.map(action => action.label), ['Make default']);
+  assert.equal(foreign.description, '/outside');
+  assert.deepEqual(add.fields[0].options.map(option => option.value), ['', 'gateway:Hatchet']);
+});
+
+test('multi-host actions rebase edits without changing other paths or defaults, and clear only the last saved target', async () => {
+  let agent = agentWithExecution([localExecution, windowsExecution, foreignExecution]);
+  const initial = await assignmentGroups(agent, [{ gatewayId: 'Laptop', approved: true }, { gatewayId: 'Hatchet', approved: true }]);
+  const [local, windows, foreign, add] = initial.formGroups;
+  const writes = [];
+  const context = {
+    readAgents: async () => [agent],
+    saveAgentExecutionConfiguration: async (id, patch) => {
+      assert.equal(id, agent.id);
+      writes.push(patch);
+      agent = { ...agent, ...patch };
+    },
+  };
+  const button = (group, label) => group.actions.find(action => action.label === label)?.id;
+  const newHost = (host, root) => ({ [add.fields[0].id]: host, [add.fields[1].id]: root });
+  const windowsRoot = String.raw`\\build-host\Workspace Root\Project`;
+  await handleSettingsAction(button(windows, 'Save workspace'), { [windows.fields[0].id]: windowsRoot }, context);
+  assert.deepEqual(writes[0], { executionTargets: [localExecution, { ...windowsExecution, workspaceRoot: windowsRoot }, foreignExecution], defaultExecutionTargetId: 'default' });
+  await assert.rejects(handleSettingsAction(button(add, 'Add host'), newHost('gateway:Laptop', 'D:/work'), context), /already assigned/);
+  await assert.rejects(handleSettingsAction(button(add, 'Add host'), newHost('gateway:Hatchet', 'relative'), context), /absolute workspace path/);
+  await assert.rejects(handleSettingsAction(button(add, 'Add host'), newHost('local', '/other'), context), /already assigned/);
+  await handleSettingsAction(button(add, 'Add host'), newHost('gateway:Hatchet', '/mnt/lab'), context);
+  const appended = agent.executionTargets.at(-1);
+  assert.match(appended.id, /^Hatchet-[0-9a-f]{20}$/);
+  assert.equal(writes[1].defaultExecutionTargetId, 'default');
+  assert.deepEqual(writes[1].executionTargets, [...writes[0].executionTargets, { id: appended.id, kind: 'remote', providerId: 'node-goblin', targetId: 'Hatchet', workspaceRoot: '/mnt/lab' }]);
+  await handleSettingsAction(button(windows, 'Make default'), { [windows.fields[0].id]: 'unsaved' }, context);
+  assert.deepEqual(writes[2], { defaultExecutionTargetId: windowsExecution.id });
+  await assert.rejects(handleSettingsAction(button(windows, 'Remove host'), {}, context), /Make another host/);
+  await handleSettingsAction(button(foreign, 'Make default'), {}, context);
+  await handleSettingsAction(button(windows, 'Remove host'), {}, context);
+  assert.deepEqual(writes[4], { executionTargets: [localExecution, foreignExecution, appended], defaultExecutionTargetId: foreignExecution.id });
+  assert.ok(!button(local, 'Remove host'), 'default cannot be removed from the initial multi-host view');
+  agent = agentWithExecution([localExecution]);
+  const [remaining] = (await assignmentGroups(agent, [])).formGroups;
+  await handleSettingsAction(button(remaining, 'Remove host'), {}, context);
+  assert.deepEqual(writes[5], { executionTargets: [], defaultExecutionTargetId: 'default' });
+  assert.equal((await assignmentGroups(agent, [])).meta, 'Default: Local controller');
+  await handleSettingsAction(button(add, 'Add host'), newHost('gateway:Hatchet', '/mnt/lab'), context);
+  assert.notEqual(writes[6].defaultExecutionTargetId, appended.id, 're-adding never reuses an old assignment ID');
+  assert.equal(writes[6].defaultExecutionTargetId, writes[6].executionTargets[0].id);
+});
+
+test('an unresolved legacy assignment is not presented as local or inferred as a Node Goblin host', async () => {
+  const agent = { ...agentWithExecution([]), executionEnvironment: { kind: 'unresolved', legacyKind: 'gateway', targetId: 'Legacy', workspaceRoot: '/work' } };
+  const item = await assignmentGroups(agent, [{ gatewayId: 'Legacy', approved: true }]);
+  assert.equal(item.meta, 'Unresolved legacy assignment');
+  assert.match(item.formGroups[1].actions[0].confirm, /Replace the unresolved assignment/);
+  assert.equal(item.formGroups[1].fields[0].value, undefined);
+});

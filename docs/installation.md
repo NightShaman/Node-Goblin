@@ -106,7 +106,7 @@ Make the controller reachable from that host:
 
 The Host Gateway controller port is separate from Burrow's web interface. If `localhost` resolves to an unavailable IPv6 loopback listener, use `127.0.0.1:7443` for the IPv4 mapping above.
 
-Compare the current pairing code independently, confirm it on the host with `sudo node-goblin confirm-pairing CODE` when using first no-CA trust, and approve the matching live request in Burrow. Then assign the agent's **Configured gateway** execution target to this gateway and choose a workspace path on the host. Leaving the agent on **Local controller** still executes inside Burrow's container. See [pairing and assignment](pairing.md).
+Compare the current pairing code independently, confirm it on the host with `sudo node-goblin confirm-pairing CODE` when using first no-CA trust, and approve the matching live request in Burrow. Then add the gateway under the agent’s **Add host** form and choose a workspace path on that machine. Leaving the agent on **Local controller** still executes inside Burrow's container. See [pairing and assignment](pairing.md).
 
 Host execution uses the native service account's permissions; a workspace path is not a sandbox. Grant only the host files and commands needed. This arrangement does not require a host-root mount or Docker socket mount in Burrow. Giving the host runtime access to Docker itself is a separate, powerful permission decision. Restarting Burrow interrupts its controller connection, so keep a local or SSH recovery route for maintenance.
 

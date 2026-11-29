@@ -72,29 +72,13 @@ The repository also supports HMAC enrollment for existing deployments:
 
 In **Agent assignments**:
 
-1. Choose **Configured gateway**.
-2. Select the approved gateway ID.
-3. Enter an absolute workspace root on that host.
-4. Save the assignment.
+1. Select the agent.
+2. Under **Add host**, choose the approved gateway or **Local controller**, enter an absolute workspace root on that machine, and select **Add host**.
+3. The first saved host becomes the default. When adding another host, leave the default as is, or choose **Make default** on the host that should handle ordinary work.
 
-The UI sends a Core-owned agent update shaped as:
+Each assigned host has its own workspace. Use **Save workspace** to update its path. If two or more hosts are assigned, make another host the default before removing the current one. Removing the last saved host restores the controller’s standard agent workspace.
 
-```json
-{
-  "executionEnvironment": {
-    "kind": "remote",
-    "providerId": "node-goblin",
-    "targetId": "worker-01",
-    "workspaceRoot": "/srv/burrow/workspaces/example"
-  }
-}
-```
-
-No extra per-agent Node Goblin capability approval is required after the installed provider is admitted and the host is paired. Assignment selects where future turns execute; Core retains its normal execution policy.
-
-Assignments apply to future turns. Core owns when and how an assignment is admitted; the model does not select a different host mid-turn through this UI. An absolute workspace is a location, not confinement of process or filesystem access.
-
-To return an agent to the controller, choose **Local controller** and an absolute local workspace, then save. The local assignment omits provider and target IDs.
+Assignments apply to future turns. An agent can select an assigned non-default host for an individual native operation without moving other work off the default. No extra per-agent Node Goblin capability approval is required after the installed provider is admitted and the host is paired. An absolute workspace is a location, not confinement of process or filesystem access.
 
 ## Revoke and unpair
 

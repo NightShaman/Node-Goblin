@@ -9,7 +9,7 @@ Node Goblin supplies declarative settings data and action handlers. BURROW rende
 | Controller & TLS | Enable listener, choose bind host/port, save or clear TLS material | Saved listener/TLS changes require BURROW restart |
 | Pending pairings | Compare pairing transcript codes; approve/reject a host | Requires a current live challenge and host confirmation for first no-CA pairing |
 | Gateways | View trust and live metadata; provision HMAC credentials; revoke | Secret input is not returned by the settings API |
-| Agent assignments | Select local or gateway execution and workspace | Writes the Core agent API and applies to future turns |
+| Agent assignments | Assign hosts, set each workspace, and choose the default | Writes the Core agent API and applies to future turns |
 
 ## Controller and TLS
 
@@ -27,7 +27,7 @@ A process list in gateway health is the controller's view of accepted operations
 
 ## Agent assignments and access
 
-Choose a configured, approved gateway and an absolute workspace, then save. The selector is populated from configured trust records and is not itself a proof of current approval or connectivity; check the gateway’s trust and live status separately. This updates the Core agent execution environment for future turns. There is no additional per-agent Node Goblin capability approval. An assignment does not create a workspace, grant host filesystem permissions, or sandbox the agent; the `burrow` service account needs access and defines the operating-system authority available to execution.
+Add the local controller or a configured gateway with an absolute workspace path. The default handles ordinary work; agents can select another assigned host for an individual native operation. Gateway options reflect trust records, not current connectivity. An assignment does not create a workspace, grant host permissions, or sandbox the agent; execution uses the host account’s existing access.
 
 ## Telemetry
 

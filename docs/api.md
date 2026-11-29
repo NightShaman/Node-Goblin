@@ -91,13 +91,19 @@ There is no direct filesystem HTTP route in this module. Core calls `executeNati
 
 ## Core-owned assignment route
 
-The UI also calls `PATCH /api/agents/:agentId` with an `executionEnvironment` object. That route is not implemented by Node Goblin; consult Burrow's API contract for admission and persistence. The exact remote assignment payload is:
+The assignment UI reads `GET /api/agents` and updates an agent through `PATCH /api/agents/:agentId`. Core owns both routes and their validation. A full assignment update carries the complete list and its default assignment ID:
 
 ```json
-{"executionEnvironment":{"kind":"remote","providerId":"node-goblin","targetId":"my-gateway","workspaceRoot":"/srv/burrow/workspaces/example"}}
+{
+  "executionTargets": [
+    { "id": "default", "kind": "local", "workspaceRoot": "/workspace/example" },
+    { "id": "worker-01-assignment", "kind": "remote", "providerId": "node-goblin", "targetId": "worker-01", "workspaceRoot": "/srv/burrow/workspaces/example" }
+  ],
+  "defaultExecutionTargetId": "default"
+}
 ```
 
-The UI requires an absolute workspace root and a gateway for remote assignments. Core owns validation and permission enforcement; this setting is not a host-side filesystem sandbox.
+`executionTarget` in a Core operation refers to the assignment `id`, not the gateway `targetId`. Changing only the default sends only `defaultExecutionTargetId`. The legacy `executionEnvironment` view is derived from the default. This setting does not sandbox the host filesystem.
 
 ## Safe client behavior
 

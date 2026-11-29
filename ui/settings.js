@@ -45,7 +45,7 @@ export const settingsContribution = Object.freeze({
     {
       id: 'assignments',
       label: 'Agent assignments',
-      description: 'Choose where each agent executes future turns. Assignments are controller-owned and apply to future turns only.',
+      description: 'Ordinary work uses the default. Other hosts can be selected per operation. Changes apply to future turns.',
       layout: 'form-inventory',
       items: Object.freeze([]),
     },
@@ -86,23 +86,9 @@ export async function createSettingsContribution(context) {
     })
     .filter((item, index, entries) => entries.findIndex((candidate) => candidate.gatewayId === item.gatewayId) === index)
     .map((item) => ({ value: String(item.gatewayId), label: String(item.gatewayId) }))];
-  const assignmentItems = (Array.isArray(context.agents) ? context.agents : []).map((agent) => {
-    const current = agent.executionEnvironment || {};
-    const kind = current.kind === 'remote' ? 'remote' : 'local';
-    const targetId = kind === 'remote' && current.providerId === 'node-goblin' ? String(current.targetId || '') : '';
-    return {
-      id: String(agent.id),
-      label: String(agent.name || agent.id),
-      description: 'Controller-owned assignment for future turns. The model cannot switch hosts mid-turn.',
-      meta: `${kind === 'remote' ? `Gateway: ${targetId || 'not selected'}` : 'Local controller'} · ${current.workspaceRoot || 'Workspace not set'}`,
-      fields: [
-        { id: `assignment-kind:${agent.id}`, label: 'Runs on', control: 'select', value: kind, options: [{ value: 'local', label: 'Local controller' }, { value: 'remote', label: 'Configured gateway' }] },
-        { id: `assignment-gateway:${agent.id}`, label: 'Gateway', control: 'select', value: targetId, options: gatewayOptions, description: 'Required when using a gateway.' },
-        { id: `assignment-workspace:${agent.id}`, label: 'Default workspace root', control: 'text', value: String(current.workspaceRoot || ''), description: 'Use an absolute path on the selected host.' },
-      ],
-      actions: [{ id: `save-assignment:${agent.id}`, label: 'Save assignment', tone: 'primary' }],
-    };
-  });
+  const assignmentItems = (Array.isArray(context.agents) ? context.agents : [])
+    .filter((agent) => !agent.modAgent)
+    .map((agent) => assignmentItem(agent, gatewayOptions, trusted, live));
   const controller = controllerResult?.controller || {};
   const tls = controller.tls || {};
   const controllerSection = {
@@ -198,7 +184,172 @@ function isAbsoluteRemoteWorkspacePath(value) {
   return value.startsWith('/');
 }
 
-export async function handleSettingsAction(actionId, values) {
+const nodeProvider = 'node-goblin';
+const localLabel = 'Local controller';
+const wordKey = (id) => Array.from(new TextEncoder().encode(id), (byte) => byte.toString(16).padStart(2, '0')).join('');
+const fromWordKey = (key) => new TextDecoder('utf-8', { fatal: true }).decode(
+  Uint8Array.from(key.match(/.{2}/g) || [], (byte) => Number.parseInt(byte, 16)),
+);
+const hostLabel = (target) => target.kind === 'local' ? localLabel : target.targetId;
+const ownsTarget = (target) => target.kind === 'local' || target.providerId === nodeProvider;
+
+function assignmentItem(agent, gatewayOptions, trusted, live) {
+  const item = { id: String(agent.id), label: String(agent.name || agent.id), editLabel: 'Execution hosts' };
+  const compatibility = agent.executionEnvironment;
+  if (!Array.isArray(agent.executionTargets)) {
+    // Older Core supports only the compatibility view. Do not rewrite another provider's assignment.
+    if (compatibility?.kind === 'remote' && !ownsTarget(compatibility)) {
+      return { ...item, meta: `Default: ${hostLabel(compatibility)} (${compatibility.providerId})` };
+    }
+    const kind = compatibility && compatibility.kind !== 'local' ? 'remote' : 'local';
+    const gateway = compatibility?.providerId === nodeProvider ? compatibility.targetId : '';
+    return {
+      ...item,
+      meta: compatibility?.kind === 'unresolved' ? 'Unresolved legacy assignment' : `Default: ${gateway || localLabel}`,
+      fields: [
+        { id: `assignment-kind:${agent.id}`, label: 'Runs on', control: 'select', value: kind, options: [{ value: 'local', label: localLabel }, { value: 'remote', label: 'Configured gateway' }] },
+        { id: `assignment-gateway:${agent.id}`, label: 'Gateway', control: 'select', value: gateway, options: gateway && !gatewayOptions.some(option => option.value === gateway) ? [...gatewayOptions, { value: gateway, label: `${gateway} (unavailable)` }] : gatewayOptions },
+        { id: `assignment-workspace:${agent.id}`, label: 'Workspace root', control: 'text', value: compatibility?.workspaceRoot || '', description: 'Use an absolute path on the selected host.' },
+      ],
+      actions: [{ id: `save-assignment:${agent.id}`, label: 'Save assignment', tone: 'primary' }],
+    };
+  }
+  const targets = agent.executionTargets;
+  const defaultTarget = targets.find((target) => target.id === agent.defaultExecutionTargetId);
+  const unresolved = compatibility?.kind === 'unresolved';
+  const agentKey = wordKey(agent.id);
+  const locallyAssigned = targets.some(target => target.kind === 'local');
+  const available = [
+    ...(!locallyAssigned ? [{ value: 'local', label: localLabel }] : []),
+    ...gatewayOptions.slice(1).filter((option) => (
+      trusted.some((gateway) => gateway.gatewayId === option.value && !gateway.revoked) &&
+      !targets.some((target) => target.kind === 'remote' && target.providerId === nodeProvider && target.targetId === option.value)
+    )).map((option) => ({ value: `gateway:${option.value}`, label: option.label })),
+  ];
+  const formGroups = targets.map((target) => {
+    const key = `${agentKey}:${wordKey(target.id)}`;
+    const isDefault = target === defaultTarget;
+    const owned = ownsTarget(target);
+    const status = !owned ? target.providerId : target.kind === 'remote'
+      ? trusted.some((entry) => entry.gatewayId === target.targetId && !entry.revoked)
+        ? live.some((entry) => entry.gatewayId === target.targetId && entry.connected) ? '' : 'Disconnected'
+        : 'Unavailable'
+      : '';
+    const name = hostLabel(target);
+    return {
+      id: target.id,
+      label: name,
+      meta: [isDefault ? 'Default' : '', status].filter(Boolean).join(' · '),
+      ...(owned ? {
+        fields: [{ id: `execution-workspace:${key}`, label: 'Workspace root', control: 'text', value: target.workspaceRoot }],
+      } : { description: target.workspaceRoot }),
+      actions: [
+        ...(owned ? [{ id: `execution-save:${key}`, label: 'Save workspace', tone: 'primary' }] : []),
+        ...(!isDefault ? [{ id: `execution-default:${key}`, label: 'Make default', fieldEffect: 'preserve' }] : []),
+        ...(owned && (!isDefault || targets.length === 1) ? [{
+          id: `execution-remove:${key}`, label: 'Remove host', tone: 'danger', fieldEffect: 'preserve',
+          confirm: isDefault
+            ? `Remove ${name} from ${item.label}? Future turns will use the controller’s standard agent workspace.`
+            : `Remove ${name} from ${item.label}’s assigned hosts?`,
+        }] : []),
+      ],
+    };
+  });
+  if (!targets.length) formGroups.push({
+    id: 'implicit:execution',
+    label: unresolved ? 'Unresolved legacy assignment' : localLabel,
+    meta: unresolved ? '' : 'Default',
+    description: unresolved ? `Replace the unresolved assignment for ${compatibility.targetId} with a configured host.` : 'Uses the standard agent workspace. The first saved host becomes the default.',
+  });
+  if (available.length) formGroups.push({
+    id: 'add:execution', label: 'Add host',
+    fields: [
+      { id: `execution-new-host:${agentKey}`, label: 'Host', control: 'select', options: [{ value: '', label: 'Select a host' }, ...available] },
+      { id: `execution-new-root:${agentKey}`, label: 'Workspace root', control: 'text' },
+    ],
+    actions: [{ id: `execution-add:${agentKey}`, label: 'Add host', tone: 'primary', fieldEffect: 'reset',
+      ...(unresolved ? { confirm: 'Replace the unresolved assignment with this host?' } : {}),
+    }],
+  });
+  return {
+    ...item,
+    meta: unresolved ? 'Unresolved legacy assignment' : `Default: ${defaultTarget ? hostLabel(defaultTarget) : localLabel}${targets.length > 1 ? ` · ${targets.length} hosts` : ''}`,
+    formGroups,
+  };
+}
+
+function validatedWorkspace(kind, input) {
+  const value = String(input ?? '');
+  if (kind === 'remote') {
+    if (!isAbsoluteRemoteWorkspacePath(value)) {
+      throw new Error(String.raw`Enter an absolute workspace path, such as /workspace, C:\workspace, or \\server\share.`);
+    }
+    return value;
+  }
+  const root = value.trim();
+  if (!root.startsWith('/') || root.includes('\0')) {
+    throw new Error('Enter an absolute workspace path starting with /.');
+  }
+  return root;
+}
+
+async function patchAgent(agentId, configuration, context) {
+  if (context?.saveAgentExecutionConfiguration) return context.saveAgentExecutionConfiguration(agentId, configuration);
+  const response = await fetch(`/api/agents/${encodeURIComponent(agentId)}`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(configuration),
+  });
+  if (!response.ok) throw await settingsActionError(response, 'Assignment save failed');
+}
+
+async function handleExecutionAction(actionId, values, context) {
+  const match = /^(execution-(?:add|save|default|remove)):((?:[0-9a-f]{2})+)(?::((?:[0-9a-f]{2})+))?$/.exec(actionId);
+  if (!match || (match[1] === 'execution-add') === Boolean(match[3])) throw new Error('Unknown execution host action.');
+  const [, action, agentKey, targetKey] = match;
+  const agentId = fromWordKey(agentKey);
+  const targetId = targetKey ? fromWordKey(targetKey) : null;
+  // Rebase the action onto the current registry state, not the rendered card snapshot.
+  if (!context?.readAgents || !context?.saveAgentExecutionConfiguration) {
+    throw new Error('This Burrow UI version does not support editing multiple execution hosts.');
+  }
+  const save = (configuration) => patchAgent(agentId, configuration, context);
+  const agent = (await context.readAgents()).find((candidate) => candidate.id === agentId);
+  if (!agent || agent.modAgent) throw new Error('This agent is not available for execution assignment.');
+  const { executionTargets, defaultExecutionTargetId } = agent;
+  if (!Array.isArray(executionTargets)) throw new Error('This Burrow version does not support multiple execution hosts.');
+  if (action === 'execution-add') {
+    const host = String(values[`execution-new-host:${agentKey}`] || '');
+    const isLocal = host === 'local';
+    if (!isLocal && (!host.startsWith('gateway:') || !host.slice(8).trim())) throw new Error('Select a host.');
+    const kind = isLocal ? 'local' : 'remote';
+    const workspaceRoot = validatedWorkspace(kind, values[`execution-new-root:${agentKey}`]);
+    const gateway = host.slice(8).trim();
+    if (executionTargets.some((target) => isLocal ? target.kind === 'local' : target.kind === 'remote' && target.providerId === nodeProvider && target.targetId === gateway)) {
+      throw new Error('This host is already assigned.');
+    }
+    const prefix = isLocal ? 'local' : gateway.replace(/[^a-z0-9._-]/gi, '-').slice(0, 64);
+    const random = crypto.getRandomValues(new Uint8Array(10));
+    const id = `${prefix}-${Array.from(random, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+    return save({
+      executionTargets: [...executionTargets, { id, kind, workspaceRoot, ...(!isLocal ? { providerId: nodeProvider, targetId: gateway } : {}) }],
+      defaultExecutionTargetId: executionTargets.length ? defaultExecutionTargetId : id,
+    });
+  }
+  const target = executionTargets.find((entry) => entry.id === targetId);
+  if (!target) throw new Error('This host is no longer assigned. Reopen Settings to refresh.');
+  if (action === 'execution-default') return save({ defaultExecutionTargetId: target.id });
+  if (!ownsTarget(target)) throw new Error('This host is managed by another provider.');
+  if (action === 'execution-remove') {
+    if (defaultExecutionTargetId === target.id && executionTargets.length > 1) {
+      throw new Error('Make another host the default before removing this host.');
+    }
+    const remaining = executionTargets.filter((entry) => entry.id !== target.id);
+    return save({ executionTargets: remaining, defaultExecutionTargetId: remaining.length ? defaultExecutionTargetId : 'default' });
+  }
+  const workspaceRoot = validatedWorkspace(target.kind, values[`execution-workspace:${agentKey}:${targetKey}`]);
+  return save({ executionTargets: executionTargets.map((entry) => entry === target ? { ...target, workspaceRoot } : entry), defaultExecutionTargetId });
+}
+
+export async function handleSettingsAction(actionId, values, context) {
   if (actionId.startsWith('revoke-gateway:')) {
     const gatewayId = actionId.slice('revoke-gateway:'.length);
     await fetch(`/api/mods/node-goblin/gateway-trust/${encodeURIComponent(gatewayId)}`, { method: 'DELETE' }).then(async (response) => {
@@ -213,21 +364,16 @@ export async function handleSettingsAction(actionId, values) {
     });
     return;
   }
+  if (actionId.startsWith('execution-')) return handleExecutionAction(actionId, values, context);
   if (actionId.startsWith('save-assignment:')) {
     const agentId = actionId.slice('save-assignment:'.length);
     const kind = String(values[`assignment-kind:${agentId}`] || 'local');
-    const workspaceValue = String(values[`assignment-workspace:${agentId}`] ?? '');
-    const workspaceRoot = kind === 'remote' ? workspaceValue : workspaceValue.trim();
     const targetId = String(values[`assignment-gateway:${agentId}`] || '').trim();
-    if (kind === 'remote') {
-      if (!targetId) throw new Error('Select a gateway.');
-      if (!isAbsoluteRemoteWorkspacePath(workspaceRoot)) {
-        throw new Error(String.raw`Enter an absolute workspace path, such as /workspace, C:\workspace, or \\server\share.`);
-      }
-    } else if (!workspaceRoot.startsWith('/')) {
-      throw new Error('Enter an absolute workspace path starting with /.');
-    }
-    await fetch(`/api/agents/${encodeURIComponent(agentId)}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ executionEnvironment: { kind, workspaceRoot, ...(kind === 'remote' ? { providerId: 'node-goblin', targetId } : {}) } }) }).then(async (response) => { if (!response.ok) throw new Error((await response.text()) || `Assignment save failed (${response.status}).`); });
+    if (kind === 'remote' && !targetId) throw new Error('Select a gateway.');
+    const workspaceRoot = validatedWorkspace(kind, values[`assignment-workspace:${agentId}`]);
+    await patchAgent(agentId, {
+      executionEnvironment: { kind, workspaceRoot, ...(kind === 'remote' ? { providerId: nodeProvider, targetId } : {}) },
+    }, context);
     return;
   }
   if (actionId === 'enroll-gateway' || actionId.startsWith('rotate-gateway:')) {

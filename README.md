@@ -97,10 +97,9 @@ Use the current code: reconnecting can create a new pairing transcript. Controll
 
 In **Node Goblin → Agent assignments**:
 
-1. Choose **Configured gateway** for the agent.
-2. Select the approved host.
-3. Enter an absolute workspace path on that host that the `burrow` account can access.
-4. Save the assignment.
+1. Select the agent.
+2. Under **Add host**, choose the approved gateway and enter an absolute workspace path that the host account can access.
+3. Select **Add host**. The first saved host becomes the default. If other hosts are assigned, select **Make default** only if ordinary work should move to this host.
 
 Assignments apply to **future turns**. Start a new turn with a harmless command or file read in a disposable workspace, then check the returned host identity, working directory, and result.
 
