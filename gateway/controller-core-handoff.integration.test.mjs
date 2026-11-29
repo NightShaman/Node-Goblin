@@ -6,9 +6,10 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { GatewayDaemon } from './lib/daemon.mjs';
+import { CodexProcesses } from './lib/codex-process.mjs';
 import { OperationJournal } from './lib/journal.mjs';
 import { OutboundGatewayTransport } from './lib/network-transport.mjs';
 
@@ -39,7 +40,7 @@ function memoryStore(initial) {
   };
 }
 
-test('installed Node controller hot updates close old TLS listener, reconnect saved-trust gateway and execute afterward',
+test('installed Node controller rejects updates during native sessions, then hot updates TLS and reconnects saved-trust gateway',
   { skip: !coreRoot ? 'set BURROW_CORE_SOURCE_ROOT to a Core source checkout with dependencies' : false, timeout: 60000 }, async t => {
     assert.ok(path.isAbsolute(coreRoot));
     const coreImport = file => import(pathToFileURL(path.join(coreRoot, file)).href);
@@ -99,6 +100,12 @@ test('installed Node controller hot updates close old TLS listener, reconnect sa
     assert.equal(current().status, 'loaded', current().error);
     assert.equal((await controllerState()).controller.running, true, 'activation itself establishes listener readiness');
     daemon = new GatewayDaemon({ journal: new OperationJournal({ filePath: path.join(root, 'journal.json') }) });
+    // Real connection-owned children; never launch a paid/live native CLI.
+    const nativeProcesses = new CodexProcesses({
+      executable: () => process.execPath, claudeExecutable: () => process.execPath, geminiExecutable: () => process.execPath,
+      spawnProcess: (exe, args, options) => spawn(exe, ['-e', 'process.stdin.pipe(process.stdout)'], options),
+    });
+    daemon.codex = nativeProcesses;
     transport = new OutboundGatewayTransport({ host: '127.0.0.1', port, gatewayId: 'fixture-node', stateDir: path.join(root, 'trust'),
       enrollmentToken: shared, ca: cert, daemon, reconnectMinMs: 10, reconnectMaxMs: 100 });
     let authentications = 0;
@@ -117,6 +124,91 @@ test('installed Node controller hot updates close old TLS listener, reconnect sa
       assert.equal(result.targetId, 'fixture-node');
     };
     await execute(0);
+    for (const runtime of ['codex', 'claude', 'gemini']) {
+      const old = current();
+      const host = old.host;
+      const controller = registry.get('node-goblin');
+      const socket = transport.socket;
+      const connectionId = transport.connectionId;
+      const count = authentications;
+      const operationId = `native-handoff-${runtime}`;
+      const rpc = (action, params = {}) => controller.codexRpc({ targetId: 'fixture-node', method: `${runtime}.${action}`, params: { operationId, ...params } });
+      const params = runtime === 'claude'
+        ? { token: 'disposable-test-oauth', args: ['-p', '--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose',
+          '--allowedTools', 'Bash,Edit,Write,Read,Glob,Grep,NotebookEdit', '--permission-prompts', 'none', '--model', 'claude-sonnet-4-6'] }
+        : runtime === 'gemini'
+          ? { apiKey: 'disposable-test-key', args: ['-p', 'Echo acceptance test', '--output-format', 'stream-json', '--model', 'gemini-3-pro-preview', '--approval-mode', 'yolo', '--skip-trust'] }
+          : {};
+      let child;
+      try {
+        assert.equal(host.activeOperationCount(), 0, `${runtime}: idle before open`);
+        // Native validation creates private CLI settings before spawning. Scope
+        // those writes to this fixture, even when ambient CLI homes are set.
+        const savedEnv = { BURROW_GATEWAY_STATE_DIR: process.env.BURROW_GATEWAY_STATE_DIR, CODEX_HOME: process.env.CODEX_HOME };
+        try {
+          process.env.BURROW_GATEWAY_STATE_DIR = path.join(root, 'native-state');
+          process.env.CODEX_HOME = path.join(root, 'native-state', 'codex');
+          assert.deepEqual(await rpc('open', { cwd: root, ...params }), { operationId });
+        } finally {
+          for (const [name, value] of Object.entries(savedEnv)) {
+            if (value === undefined) delete process.env[name]; else process.env[name] = value;
+          }
+        }
+        const session = nativeProcesses.sessions.get(operationId);
+        assert.ok(session, `${runtime}: real native session exists`);
+        child = session.child;
+        assert.ok(child.pid, `${runtime}: native process spawned`);
+        assert.equal(session.owner, connectionId, `${runtime}: authenticated connection owns process`);
+        assert.equal(session.runtime, runtime);
+        assert.equal(host.activeOperationCount(), 1, `${runtime}: Core retains session between RPCs`);
+        assert.equal((await rpc('read')).done, false);
+        assert.equal(host.activeOperationCount(), 1, `${runtime}: nonterminal read retains session`);
+        await assert.rejects(lifecycle.transition({ modId: 'node-goblin', installed: true, enabled: true, action: 'update', updateStrategy: 'stop-before-start' }),
+          error => error.message === 'mod_busy' && error.statusCode === 409, `${runtime}: update rejects live native session`);
+        assert.equal(current(), old, `${runtime}: original mod preserved`);
+        assert.equal(current().host.child, host.child);
+        assert.equal(host.child.connected, true);
+        assert.equal(registry.get('node-goblin'), controller);
+        const assertConnection = () => {
+          assert.equal(transport.socket, socket, `${runtime}: original TLS socket preserved`);
+          assert.equal(socket.destroyed, false);
+          assert.equal(transport.authenticated, true);
+          assert.equal(transport.connectionId, connectionId);
+          assert.equal(authentications, count, `${runtime}: no reconnect`);
+        };
+        assertConnection();
+        assert.equal(nativeProcesses.sessions.get(operationId), session);
+        assert.equal(child.exitCode, null);
+        assert.equal(child.signalCode, null);
+        const echo = `echo-after-rejected-update-${runtime}\n`;
+        assert.equal((await rpc('write', { data: echo })).written, true);
+        let output = '';
+        await until(async () => {
+          const result = await rpc('read');
+          assert.equal(result.done, false);
+          output += result.data;
+          assert.equal(host.activeOperationCount(), 1, `${runtime}: echo retains Core session`);
+          return output === echo;
+        }, `${runtime} echo after rejected update`);
+        assertConnection();
+        const closed = await rpc('close'); // EOF, without cancellation or a synthetic terminal response.
+        if (!closed.closed) assert.equal(host.activeOperationCount(), 1, `${runtime}: stdin close alone retains session`);
+        let terminal;
+        await until(async () => {
+          terminal = await rpc('read');
+          return terminal.done === true;
+        }, `${runtime} actual terminal read`);
+        assert.equal(terminal.exitCode, 0);
+        assert.equal(terminal.signal, null);
+        assert.equal(nativeProcesses.sessions.has(operationId), false);
+        assert.equal(host.activeOperationCount(), 0, `${runtime}: terminal read releases Core session`);
+        assertConnection();
+      } finally {
+        child ??= nativeProcesses.sessions.get(operationId)?.child;
+        nativeProcesses.destroy(operationId);
+        if (child) await until(() => child.exitCode !== null || child.signalCode !== null, `${runtime} child cleanup`);
+      }
+    }
     for (let index = 1; index <= 3; index++) {
       const old = current();
       const oldHost = old.host;
