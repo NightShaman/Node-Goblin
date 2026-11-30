@@ -124,6 +124,54 @@ test('installed Node controller rejects updates during native sessions, then hot
       assert.equal(result.targetId, 'fixture-node');
     };
     await execute(0);
+    // Audit 053a4a54 F1: actual TLS disconnect while an accepted remote
+    // operation remains alive. No synthetic child IPC or error classification.
+    for (const kind of ['process', 'filesystem']) {
+      const controller = registry.get('node-goblin');
+      const old = current(), host = old.host, pid = host.child.pid;
+      const operationId = `uncertain-${kind}`;
+      const filePath = path.join(root, `${kind}-after-disconnect.txt`);
+      const request = { operationId, targetId: 'fixture-node', parentRunId: 'run-disconnect', toolCallId: `call-${kind}`,
+        ...(kind === 'process' ? { process: { command: `printf once >> '${filePath}'`, cwd: root, timeoutMs: 5000 } }
+          : { operation: { tool: 'files_write', arguments: { filePath, content: 'once' } } }) };
+      const call = () => kind === 'process' ? controller.executeProcess(request) : controller.executeNativeFilesystem(request);
+      const telemetry = daemon.telemetry;
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      let entered = false, executions = 0;
+      daemon.telemetry = { ...telemetry, async execute(input) {
+        if (input.operationId === operationId) { entered = true; executions++; await gate; }
+        return telemetry.execute(input);
+      } };
+      try {
+        const pending = call().then(result => ({ result }), error => ({ error }));
+        await until(() => entered && daemon.controllers.has(operationId), `${kind} accepted and gated at gateway`);
+        assert.equal(host.activeOperationCount(), 1);
+        const count = authentications;
+        transport.socket.destroy();
+        const outcome = await pending;
+        assert.equal(outcome.error?.message, 'gateway_disconnected');
+        assert.equal(daemon.controllers.has(operationId), true, 'remote operation survives transport disconnect');
+        assert.equal(host.activeOperationCount(), 1, 'correlated transport error is not terminal proof');
+        await assert.rejects(lifecycle.transition({ modId: 'node-goblin', installed: true, enabled: true, action: 'update', updateStrategy: 'stop-before-start' }),
+          error => error.message === 'mod_busy' && error.statusCode === 409);
+        assert.equal(current(), old); assert.equal(host.child.pid, pid); assert.equal(host.child.connected, true);
+        assert.equal(registry.get('node-goblin'), controller);
+        await until(() => authentications > count && transport.authenticated, `${kind} reconnects without controller replacement`);
+        // Existing same-ID reconciliation is deliberate, not an automatic retry.
+        // In-progress is not terminal either, and must not release the first call.
+        await assert.rejects(call(), /operation_in_progress/);
+        assert.ok(host.activeOperationCount() >= 1);
+        assert.equal(executions, 1);
+        release();
+        await until(() => !daemon.controllers.has(operationId) && daemon.journal.inspect(operationId), `${kind} genuine terminal journal entry`);
+        assert.equal(host.activeOperationCount() > 0, true, 'unobserved remote completion cannot silently release Core accounting');
+        assert.equal((await call()).ok, true, 'validated journal replay reconciles retained identity');
+        assert.equal(host.activeOperationCount(), 0);
+        assert.equal(executions, 1, 'journal replay never re-executes remote work');
+        assert.equal(await fs.readFile(filePath, 'utf8'), 'once');
+      } finally { release(); daemon.telemetry = telemetry; }
+    }
     for (const runtime of ['codex', 'claude', 'gemini']) {
       const old = current();
       const host = old.host;

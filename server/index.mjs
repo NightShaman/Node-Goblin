@@ -191,7 +191,9 @@ const SAFE_GATEWAY_DISPATCH_ERRORS = new Set([
 function safeTelemetryDispatchError(error) {
   const candidate = error?.code || error?.message;
   const code = SAFE_GATEWAY_DISPATCH_ERRORS.has(candidate) ? candidate : 'gateway_dispatch_failed';
-  return controllerError(code, SAFE_CONTROLLER_ERRORS.has(code) ? error?.reason : undefined);
+  const safe = controllerError(code, SAFE_CONTROLLER_ERRORS.has(code) ? error?.reason : undefined);
+  if (error?.operationState === 'terminal' || error?.operationState === 'not-started') safe.operationState = error.operationState;
+  return safe;
 }
 
 function serviceError(error) {
@@ -201,12 +203,13 @@ function serviceError(error) {
   return Object.assign(problem(code, statusCode), { code, ...(safe.reason ? { reason: safe.reason } : {}) });
 }
 
-function dispatchError(envelope) {
+function dispatchError(envelope, dispatch, operationId) {
   const detail = envelope?.error || {};
   const code = SAFE_GATEWAY_DISPATCH_ERRORS.has(detail.code) ? detail.code : 'gateway_dispatch_failed';
   // A peer can echo private request data in any property. Only the known code
   // crosses this error boundary; do not attach the peer response to the Error.
-  return Object.assign(new Error(code), { code });
+  const terminal = operationId && detail.operationId === operationId && dispatch?.accepted?.operationId === operationId;
+  return Object.assign(new Error(code), { code, ...(terminal ? { operationState: 'terminal' } : {}) });
 }
 
 const OPERATIONS_NAME = 'controllerOperations';
@@ -281,7 +284,7 @@ function terminalEvidence(dispatch) {
 /** Map authenticated gateway evidence to the result shape consumed by shell_exec callers. */
 export function shellExecResult(request, dispatch) {
   const response = dispatch?.response;
-  if (!response?.ok) throw dispatchError(response);
+  if (!response?.ok) throw dispatchError(response, dispatch, request.operationId);
   const evidence = terminalEvidence(dispatch);
   if (!evidence || evidence.type !== 'process.result') throw Object.assign(new Error('gateway_terminal_evidence_missing'), { code: 'gateway_terminal_evidence_missing' });
   const operationId = request.operationId;
@@ -333,82 +336,99 @@ export function createProcessController(service, { logger = console, operationSt
       return dispatch.response.result;
     },
     async executeProcess(request = {}, { abortSignal = null } = {}) {
-      const operationId = String(request.operationId ?? '').trim();
-      const targetId = String(request.targetId ?? '').trim();
-      const gatewayId = targetId;
-      if (!OPERATION_ID.test(operationId)) throw new Error('operation_id_invalid');
-      if (!targetId) throw new Error('target_id_required');
-      let process;
-      try { process = cleanProcessRequest(request.process); }
-      catch (error) { throw new Error(error.message); }
-      const telemetryConfiguration = normalizePrivateTelemetryConfiguration(request.telemetryConfiguration);
-      const params = { operationId, ...process, ...(request.traceContext ? { traceContext: cleanTraceContext(request.traceContext) } : {}) };
-      if (request.process.cwd) params.cwd = String(request.process.cwd);
-      if (request.process.env) params.env = { ...request.process.env };
-      if (request.process.timeoutMs != null) params.timeoutMs = Number(request.process.timeoutMs);
-      const protectedValues = request.protectedValues && typeof request.protectedValues === 'object'
-        ? { ...request.protectedValues } : null;
-      const protectedBindingMetadata = Array.isArray(request.protectedBindingMetadata)
-        ? request.protectedBindingMetadata.map((entry) => ({ ...entry })) : [];
-      if (protectedBindingMetadata.length) params.protectedBindingMetadata = protectedBindingMetadata;
-      let cancelPromise = null;
-      const cancel = () => {
-        if (!cancelPromise) cancelPromise = Promise.resolve(service.dispatchCancel(gatewayId, operationId)).catch((error) => {
-          logger.warn?.('Node Goblin cancellation dispatch failed: cancellation_dispatch_failed');
-        });
-      };
-      abortSignal?.throwIfAborted();
-      await operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'process', params);
-      abortSignal?.throwIfAborted();
-      // Values exist only in this transient dispatch object. The listener binds
-      // them to its authenticated connection and generated request id.
-      const dispatchParams = { ...params, ...(protectedValues ? { protectedValues } : {}),
-        ...(telemetryConfiguration ? { telemetryConfiguration } : {}) };
-      let dispatchPromise;
-      try { dispatchPromise = service.dispatchProcessExec(gatewayId, dispatchParams); }
-      catch (error) { throw safeTelemetryDispatchError(error); }
-      if (abortSignal?.aborted) cancel();
-      else abortSignal?.addEventListener('abort', cancel, { once: true });
+      let dispatched = false, terminal = false;
       try {
-        let rawDispatch;
-        try { rawDispatch = await dispatchPromise; }
+        const operationId = String(request.operationId ?? '').trim();
+        const targetId = String(request.targetId ?? '').trim();
+        const gatewayId = targetId;
+        if (!OPERATION_ID.test(operationId)) throw new Error('operation_id_invalid');
+        if (!targetId) throw new Error('target_id_required');
+        let process;
+        try { process = cleanProcessRequest(request.process); }
+        catch (error) { throw new Error(error.message); }
+        const telemetryConfiguration = normalizePrivateTelemetryConfiguration(request.telemetryConfiguration);
+        const params = { operationId, ...process, ...(request.traceContext ? { traceContext: cleanTraceContext(request.traceContext) } : {}) };
+        if (request.process.cwd) params.cwd = String(request.process.cwd);
+        if (request.process.env) params.env = { ...request.process.env };
+        if (request.process.timeoutMs != null) params.timeoutMs = Number(request.process.timeoutMs);
+        const protectedValues = request.protectedValues && typeof request.protectedValues === 'object'
+          ? { ...request.protectedValues } : null;
+        const protectedBindingMetadata = Array.isArray(request.protectedBindingMetadata)
+          ? request.protectedBindingMetadata.map((entry) => ({ ...entry })) : [];
+        if (protectedBindingMetadata.length) params.protectedBindingMetadata = protectedBindingMetadata;
+        let cancelPromise = null;
+        const cancel = () => {
+          if (!cancelPromise) cancelPromise = Promise.resolve(service.dispatchCancel(gatewayId, operationId)).catch((error) => {
+            logger.warn?.('Node Goblin cancellation dispatch failed: cancellation_dispatch_failed');
+          });
+        };
+        abortSignal?.throwIfAborted();
+        await operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'process', params);
+        abortSignal?.throwIfAborted();
+        // Values exist only in this transient dispatch object. The listener binds
+        // them to its authenticated connection and generated request id.
+        const dispatchParams = { ...params, ...(protectedValues ? { protectedValues } : {}),
+          ...(telemetryConfiguration ? { telemetryConfiguration } : {}) };
+        let dispatchPromise;
+        try { dispatched = true; dispatchPromise = service.dispatchProcessExec(gatewayId, dispatchParams); }
         catch (error) { throw safeTelemetryDispatchError(error); }
-        const dispatch = safeTelemetryDispatch(rawDispatch, 'gateway_process_result_invalid');
-        const result = shellExecResult(request, dispatch);
-        await operationStore?.terminal(operationId, dispatch);
-        return result;
-      } finally {
-        abortSignal?.removeEventListener?.('abort', cancel);
+        if (abortSignal?.aborted) cancel();
+        else abortSignal?.addEventListener('abort', cancel, { once: true });
+        try {
+          let rawDispatch;
+          try { rawDispatch = await dispatchPromise; }
+          catch (error) { throw safeTelemetryDispatchError(error); }
+          const dispatch = safeTelemetryDispatch(rawDispatch, 'gateway_process_result_invalid');
+          const result = shellExecResult(request, dispatch);
+          terminal = true;
+          await operationStore?.terminal(operationId, dispatch);
+          return result;
+        } finally {
+          abortSignal?.removeEventListener?.('abort', cancel);
+        }
+      } catch (error) {
+        if (!dispatched) error.operationState = 'not-started';
+        else if (terminal) error.operationState = 'terminal';
+        throw error;
       }
     },
     async executeNativeFilesystem(request = {}, { abortSignal = null } = {}) {
-      const operationId = String(request.operationId ?? '').trim();
-      const targetId = String(request.targetId ?? '').trim();
-      const gatewayId = targetId;
-      if (!OPERATION_ID.test(operationId)) throw new Error('operation_id_invalid');
-      if (!targetId) throw new Error('target_id_required');
-      const telemetryConfiguration = normalizePrivateTelemetryConfiguration(request.telemetryConfiguration);
-      const params = { operationId, parentRunId: request.parentRunId, toolCallId: request.toolCallId, tool: request.operation?.tool, arguments: { ...(request.operation?.arguments || {}) }, ...(request.traceContext ? { traceContext: cleanTraceContext(request.traceContext) } : {}) };
-      let cancelPromise = null;
-      const cancel = () => { if (!cancelPromise) cancelPromise = Promise.resolve(service.dispatchCancel(gatewayId, operationId)).catch((error) => logger.warn?.('Node Goblin cancellation dispatch failed: cancellation_dispatch_failed')); };
-      abortSignal?.throwIfAborted();
-      await operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'filesystem', params);
-      abortSignal?.throwIfAborted();
-      let dispatchPromise;
-      try { dispatchPromise = service.dispatchFilesystem(gatewayId, { ...params, ...(telemetryConfiguration ? { telemetryConfiguration } : {}) }); }
-      catch (error) { throw safeTelemetryDispatchError(error); }
-      if (abortSignal?.aborted) cancel(); else abortSignal?.addEventListener('abort', cancel, { once: true });
+      let dispatched = false, terminal = false;
       try {
-        let rawDispatch;
-        try { rawDispatch = await dispatchPromise; }
+        const operationId = String(request.operationId ?? '').trim();
+        const targetId = String(request.targetId ?? '').trim();
+        const gatewayId = targetId;
+        if (!OPERATION_ID.test(operationId)) throw new Error('operation_id_invalid');
+        if (!targetId) throw new Error('target_id_required');
+        const telemetryConfiguration = normalizePrivateTelemetryConfiguration(request.telemetryConfiguration);
+        const params = { operationId, parentRunId: request.parentRunId, toolCallId: request.toolCallId, tool: request.operation?.tool, arguments: { ...(request.operation?.arguments || {}) }, ...(request.traceContext ? { traceContext: cleanTraceContext(request.traceContext) } : {}) };
+        let cancelPromise = null;
+        const cancel = () => { if (!cancelPromise) cancelPromise = Promise.resolve(service.dispatchCancel(gatewayId, operationId)).catch((error) => logger.warn?.('Node Goblin cancellation dispatch failed: cancellation_dispatch_failed')); };
+        abortSignal?.throwIfAborted();
+        await operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'filesystem', params);
+        abortSignal?.throwIfAborted();
+        let dispatchPromise;
+        try { dispatched = true; dispatchPromise = service.dispatchFilesystem(gatewayId, { ...params, ...(telemetryConfiguration ? { telemetryConfiguration } : {}) }); }
         catch (error) { throw safeTelemetryDispatchError(error); }
-        const dispatch = safeTelemetryDispatch(rawDispatch, 'gateway_filesystem_result_invalid');
-        if (!dispatch?.response?.ok) throw dispatchError(dispatch?.response);
-        const correlated = [dispatch.accepted?.operationId, dispatch.response?.result?.operationId].filter(Boolean);
-        if (correlated.some((id) => id !== operationId)) throw new Error('gateway_operation_id_mismatch');
-        await operationStore?.terminal(operationId, dispatch);
-        return { ...dispatch.response.result.outcome, operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId, execution: { kind: 'remote', targetId } };
-      } finally { abortSignal?.removeEventListener?.('abort', cancel); }
+        if (abortSignal?.aborted) cancel(); else abortSignal?.addEventListener('abort', cancel, { once: true });
+        try {
+          let rawDispatch;
+          try { rawDispatch = await dispatchPromise; }
+          catch (error) { throw safeTelemetryDispatchError(error); }
+          const dispatch = safeTelemetryDispatch(rawDispatch, 'gateway_filesystem_result_invalid');
+          if (!dispatch?.response?.ok) throw dispatchError(dispatch?.response, dispatch, operationId);
+          const correlated = [dispatch.accepted?.operationId, dispatch.response?.result?.operationId].filter(Boolean);
+          if (correlated.some((id) => id !== operationId)) throw new Error('gateway_operation_id_mismatch');
+          const outcome = dispatch.response.result.outcome;
+          terminal = outcome && typeof outcome === 'object' && outcome.tool === request.operation?.tool && typeof outcome.ok === 'boolean';
+          await operationStore?.terminal(operationId, dispatch);
+          return { ...dispatch.response.result.outcome, operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId, execution: { kind: 'remote', targetId } };
+        } finally { abortSignal?.removeEventListener?.('abort', cancel); }
+      } catch (error) {
+        if (!dispatched) error.operationState = 'not-started';
+        else if (terminal) error.operationState = 'terminal';
+        throw error;
+      }
     },
   });
 }
@@ -463,6 +483,7 @@ export async function createControllerService({ settings, secrets, listenerFacto
   let settled = false;
   let timer;
   let closePromise;
+  const unavailableHandlers = new Set();
   let resolveReady, rejectReady;
   const readiness = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
   // Service creation remains inspectable without awaiting readiness.
@@ -485,8 +506,13 @@ export async function createControllerService({ settings, secrets, listenerFacto
     startReason = SAFE_CONTROLLER_REASONS.has(error?.code) ? error.code : undefined;
     const safe = controllerError(code, startReason);
     logger.error?.(`Node Goblin controller listener failed: ${code}${startReason ? ` reason=${startReason}` : ''}`);
-    // Reject only once cleanup has completed; discard arbitrary cleanup errors.
-    void closeListener().catch(() => {}).then(() => settle(safe));
+    // Readiness is a one-shot startup promise. Later health loss must also
+    // withdraw the registered controller before Core can publish a dead candidate.
+    const closing = closeListener();
+    for (const handler of unavailableHandlers) { try { handler(safe); } catch {} }
+    unavailableHandlers.clear();
+    // Reject initial readiness only once cleanup has completed.
+    void closing.catch(() => {}).then(() => settle(safe));
   };
   let telemetryConfiguration = { enabled: false, endpoint: '' };
   if (!config.enabled) settle();
@@ -552,6 +578,12 @@ export async function createControllerService({ settings, secrets, listenerFacto
   });
   return Object.freeze({
     state,
+    onUnavailable(handler) {
+      if (typeof handler !== 'function') throw new Error('controller_health_handler_invalid');
+      if (closed) handler(controllerError(startError || 'controller_listener_closed', startReason));
+      else unavailableHandlers.add(handler);
+      return () => unavailableHandlers.delete(handler);
+    },
     ready: async () => {
       if (!settled) timer?.ref?.();
       await readiness;
@@ -643,23 +675,23 @@ export async function createControllerService({ settings, secrets, listenerFacto
     listOperationActivity: (options) => listener?.listOperationActivity?.(options) ?? [],
     snapshotOperationActivity: () => listener?.snapshotOperationActivity?.() ?? { available: false, maxEntries: null, operations: [] },
     async dispatchCodex(gatewayId, method, params) {
-      if (!listening) throw controllerError(startError || 'controller_not_running', startReason);
+      if (!listening) throw Object.assign(controllerError(startError || 'controller_not_running', startReason), { operationState: 'not-started' });
       return listener.dispatchCodex(gatewayId, method, params);
     },
     async dispatchDesktop(gatewayId, params) {
-      if (!listening) throw controllerError(startError || 'controller_not_running', startReason);
+      if (!listening) throw Object.assign(controllerError(startError || 'controller_not_running', startReason), { operationState: 'not-started' });
       return listener.dispatchDesktop(gatewayId, params);
     },
     async dispatchProcessExec(gatewayId, params) {
-      if (!listening) throw controllerError(startError || 'controller_not_running', startReason);
+      if (!listening) throw Object.assign(controllerError(startError || 'controller_not_running', startReason), { operationState: 'not-started' });
       return redact(await listener.dispatchProcessExec(gatewayId, params), [...secretValues]);
     },
     async dispatchFilesystem(gatewayId, params) {
-      if (!listening) throw controllerError(startError || 'controller_not_running', startReason);
+      if (!listening) throw Object.assign(controllerError(startError || 'controller_not_running', startReason), { operationState: 'not-started' });
       return redact(await listener.dispatchFilesystem(gatewayId, params), [...secretValues]);
     },
     async dispatchCancel(gatewayId, operationId) {
-      if (!listening) throw controllerError(startError || 'controller_not_running', startReason);
+      if (!listening) throw Object.assign(controllerError(startError || 'controller_not_running', startReason), { operationState: 'not-started' });
       return redact(await listener.dispatchCancel(gatewayId, operationId), [...secretValues]);
     },
     async configureTelemetry(configuration) {
@@ -697,10 +729,17 @@ export async function activate({ api, settings, secrets, logger, processExecutio
   }
   registerDesktopTool(tools, service);
   const operationStore = createOperationCorrelationStore(settings);
-  const unregisterController = processExecution?.registerController ? processExecution.registerController(Object.freeze({
+  let unregisterController = processExecution?.registerController ? processExecution.registerController(Object.freeze({
     ...createProcessController(service, { logger, operationStore }),
     configureTelemetry: configuration => service.configureTelemetry(configuration),
   })) : null;
+  const withdraw = () => { const unregister = unregisterController; unregisterController = null; unregister?.(); };
+  const unsubscribe = service.onUnavailable?.(withdraw);
+  // Covers failure between the initial readiness await and registration, even
+  // when it happened before the health subscription was installed.
+  try { await service.ready?.(); }
+  catch (error) { unsubscribe?.(); withdraw(); try { await service.close(); } catch {} throw safeTelemetryDispatchError(error); }
+  let cleanupPromise;
   api.get('/targets', async () => ({ ok: true, targets: await storedTargets(settings) }));
   api.post('/targets', async ({ body = {} }) => {
     const targets = await storedTargets(settings); const target = cleanTarget(body);
@@ -780,9 +819,13 @@ export async function activate({ api, settings, secrets, logger, processExecutio
     catch (error) { throw serviceError(error); }
   });
   return Object.freeze({
-    async close() {
-      unregisterController?.();
-      await service.close();
+    close() {
+      if (!cleanupPromise) {
+        unsubscribe?.();
+        withdraw();
+        cleanupPromise = (async () => { await service.close(); })();
+      }
+      return cleanupPromise;
     },
   });
 }

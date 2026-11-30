@@ -54,6 +54,13 @@ When the controller is enabled, mod `activate()` waits for the listener's `liste
 
 Startup listener errors, a close before readiness, or a 10-second bind timeout reject activation after listener cleanup. Readiness errors contain a fixed `code` (`controller_listener_start_failed`, `controller_listener_start_timeout`, `controller_listener_closed`, or a controller TLS setup category). A recognized OS error is retained separately as `reason`, such as `EADDRINUSE` or `EACCES`; arbitrary exception messages and properties are discarded. Controller state and listener logs expose these same safe diagnostics. Process/filesystem dispatch preserves controller failure categories rather than reporting `gateway_dispatch_failed`.
 
+If an enabled listener fails or unexpectedly closes after initial readiness,
+`service.onUnavailable(handler)` notifies its activation owner and the registered
+execution provider is withdrawn immediately. Initial readiness is not reused as
+a continuing health signal. Core therefore rejects a candidate that loses its
+listener during catalog or lifecycle publication, even while child IPC remains
+connected. Intentional cleanup withdraws once and does not report a new failure.
+
 `EADDRINUSE` means another listener owns the configured address/port. Investigate the owning process and the update handoff; Node Goblin does not retry the collision automatically. Closing or failing a service is terminal: a late bind event cannot revive it. After resolving the cause, create a new service through normal activation. TLS, trust, pairing, host, and port protocols are unchanged.
 
 ## Find retained operation metadata
@@ -67,6 +74,14 @@ API clients should keep filters unchanged while following a cursor. Concurrent a
 ## Disconnect and cancellation
 
 For ordinary process/filesystem operations, a TCP/TLS disconnect rejects the controller's pending request, but does not automatically cancel host-side work. The gateway can continue executing and journal a completed result. Reconnection alone does not prove it is safe to repeat side effects.
+
+Core retains ordinary-operation busy accounting after an uncertain transport
+reply, including after cancellation or controller withdrawal. Such an update is
+rejected as busy rather than killing the controller. A later deliberately
+requested, validated same-operation journal replay can reconcile the reservation
+without executing the work again. No automatic replay is introduced, and
+`operation_in_progress` is not terminal evidence. A known pre-dispatch rejection
+releases only that attempt, not an older uncertain operation.
 
 Service stop/restart is different from a network disconnect. The CLI handles SIGINT/SIGTERM by marking the daemon stopping and requesting cancellation of active operations before stopping transport/telemetry; systemd also owns service-process cleanup. Drain work before applying configuration, updating, or unpairing. Neither a stop request nor an interrupted connection proves a side effect was undone.
 
