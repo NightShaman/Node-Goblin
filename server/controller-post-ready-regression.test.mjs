@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -75,6 +76,29 @@ test('intentional activation close is idempotent and does not report listener fa
   assert.equal(service.state().running, false);
 });
 
+// Test-only fault injection. Ordinary callers must go through the real host
+// admission barrier. A child can lose its controller independently of that
+// barrier, so trigger its fixture route directly on owned child IPC.
+function invokeModFault(mod, routePath) {
+  const route = mod.routes.find(row => row.path === routePath);
+  if (!route) throw new Error('fixture_fault_route_missing');
+  const child = mod.host.child;
+  const requestId = `fault-${randomUUID()}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => finish(new Error('fixture_fault_timeout')), 5000);
+    function finish(error, value) {
+      clearTimeout(timer); child.off('message', onMessage);
+      error ? reject(error) : resolve(value);
+    }
+    function onMessage(message) {
+      if (message?.type !== 'result' || message.requestId !== requestId) return;
+      finish(message.error ? new Error(message.error) : null, message.result);
+    }
+    child.on('message', onMessage);
+    child.send({ type: 'invoke', requestId, routeId: route.routeId || `route-${mod.routes.indexOf(route) + 1}`, request: {} }, error => { if (error) finish(error); });
+  });
+}
+
 const coreRoot = process.env.BURROW_CORE_SOURCE_ROOT;
 for (const event of ['error', 'close']) {
   test(`Core rejects exclusive Node update when server ${event} occurs during awaited catalog publication`,
@@ -121,7 +145,10 @@ export async function activate(context) {
           if (!updating) return;
           publicationReached = true;
           assert.equal(registry.get('node-goblin'), null, 'exclusive candidate remains private during publication');
-          const invoke = (method, route) => candidate.routes.find(value => value.method === method && value.path === route).handler({});
+          await assert.rejects(candidate.routes.find(value => value.path === '/controller').handler({}), /mod_busy/, 'ordinary requests remain blocked during publication');
+          // Faults happen independently of ordinary agent admissions. Inject
+          // through fixture IPC, then observe the actual Node listener state.
+          const invoke = (_method, route) => invokeModFault(candidate, route);
           assert.equal((await invoke('GET', '/controller')).controller.running, true, 'candidate was ready before failure');
           await invoke('POST', '/fixture/listener-failure');
           // A second child RPC observes the real service after its failure handler,
