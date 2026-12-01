@@ -39,7 +39,7 @@ test('update stops, installs and restarts without changing config/trust', () => 
   const f = fixture();
   try {
     const config = fs.readFileSync(f.config);
-    const result = f.run('update.sh');
+    const result = f.run('update.sh', ['--install-node']);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /installed and service restarted/);
     assert.equal(fs.existsSync(path.join(f.installed, 'prior-marker')), false);

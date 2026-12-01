@@ -10,6 +10,7 @@ SOURCE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 NO_SYSTEMD=false
 SKIP_ACCOUNT=false
 RESTART=false
+INSTALL_NODE=false
 WITH_CODEX=false
 WITH_CLAUDE=false
 WITH_GEMINI=false
@@ -17,7 +18,7 @@ SERVICE=burrow-host-gateway.service
 SYSTEMCTL_OVERRIDE=${SYSTEMCTL:-}
 SYSTEMCTL=${SYSTEMCTL:-systemctl}
 
-usage() { echo "usage: $0 [--root DIRECTORY] [--source DIRECTORY] [--no-systemd] [--skip-account] [--restart] [--with-codex] [--with-claude] [--with-gemini]" >&2; }
+usage() { echo "usage: $0 [--root DIRECTORY] [--source DIRECTORY] [--no-systemd] [--skip-account] [--restart] [--install-node] [--with-codex] [--with-claude] [--with-gemini]" >&2; }
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --root) ROOT=$2; shift 2 ;;
@@ -25,6 +26,7 @@ while [ "$#" -gt 0 ]; do
     --no-systemd) NO_SYSTEMD=true; shift ;;
     --skip-account) SKIP_ACCOUNT=true; shift ;;
     --restart) RESTART=true; shift ;;
+    --install-node) INSTALL_NODE=true; shift ;;
     --with-codex) WITH_CODEX=true; shift ;;
     --with-claude) WITH_CLAUDE=true; shift ;;
     --with-gemini) WITH_GEMINI=true; shift ;;
@@ -46,18 +48,14 @@ fi
 SOURCE=$(CDPATH= cd -- "$SOURCE" && pwd)
 # Validate before account changes or replacing any installed assets.
 . "$SOURCE/deploy/package-common.sh"
-for tool in node tar install cp mv mktemp find chmod ln rm; do command -v "$tool" >/dev/null || exit 1; done
+for tool in tar install cp mv mktemp find chmod ln rm; do command -v "$tool" >/dev/null || exit 1; done
 if [ "$NO_SYSTEMD" = false ] && [ "$ROOT" = / ]; then
   command -v "${SYSTEMCTL:-systemctl}" >/dev/null || exit 1
 fi
-validate_package "$SOURCE"
 # Successful opt-ins belong to the package transaction and survive updates.
 [ ! -f "$(root_path /opt/burrow-host-gateway/.with-codex)" ] || WITH_CODEX=true
 [ ! -f "$(root_path /opt/burrow-host-gateway/.with-claude)" ] || WITH_CLAUDE=true
 [ ! -f "$(root_path /opt/burrow-host-gateway/.with-gemini)" ] || WITH_GEMINI=true
-if [ "$WITH_CODEX" = true ] || [ "$WITH_CLAUDE" = true ] || [ "$WITH_GEMINI" = true ]; then
-  command -v npm >/dev/null || { echo "npm required for opted-in CLI provisioning" >&2; exit 1; }
-fi
 . "$SOURCE/deploy/service-common.sh"
 if [ "$RESTART" = true ]; then
   [ "$NO_SYSTEMD" = false ] && { [ "$ROOT" = / ] || [ -n "$SYSTEMCTL_OVERRIDE" ]; } || {
@@ -68,6 +66,14 @@ if [ "$RESTART" = true ]; then
   grep -q '^BURROW_GATEWAY_CONTROLLER_URL=tls://.' "$config" && grep -q '^BURROW_GATEWAY_ID=.' "$config" || {
     echo "Update requires an existing controller and node ID; run configure first" >&2; exit 1;
   }
+fi
+
+ensure_package_node "$ROOT" "$INSTALL_NODE"
+validate_package "$SOURCE"
+if [ "$WITH_CODEX" = true ] || [ "$WITH_CLAUDE" = true ] || [ "$WITH_GEMINI" = true ]; then
+  command -v npm >/dev/null || { echo "npm required for opted-in CLI provisioning" >&2; exit 1; }
+fi
+if [ "$RESTART" = true ]; then
   echo "Updating Mini Node Goblin: restarting the service will disconnect the host and stop service-owned child processes."
 fi
 

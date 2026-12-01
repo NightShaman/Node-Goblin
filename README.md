@@ -23,7 +23,7 @@ You need:
 
 **Windows:** download the versioned **windows-x64-setup.exe** from [Development releases](https://github.com/NightShaman/Node-Goblin/releases), run Setup, and connect/pair in its window. Node is bundled; no terminal is needed. See [Windows installation](docs/windows-host-development.md) for the complete path.
 
-**Linux:** the existing systemd installer is unchanged; the following quick start covers Linux. See the [installation guide](docs/installation.md).
+**Linux:** Mini uses an existing Node.js 24.x runtime. If Node is missing or unusable, the installer can install or replace it system-wide on Ubuntu with your consent. See the [installation guide](docs/installation.md).
 
 > Pairing gives Burrow access to run processes and read or change files as the host's `burrow` service account. Choose hosts and accounts you trust. A workspace path is a working location, not a sandbox.
 
@@ -63,6 +63,8 @@ Node Goblin owns its release version, gateway archives, checksum, and bootstrap 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/GoblinKing-Burrow/Node-Goblin/main/install.sh | sudo env NODE_GOBLIN_REPOSITORY=GoblinKing-Burrow/Node-Goblin sh
 ```
+
+On Ubuntu, answer the terminal prompt to authorize Node.js provisioning if needed. For unattended installs, pass `--install-node` using `sh -s -- --install-node` in the bootstrap command. On other Linux distributions, install Node.js 24.x manually and make it available on the installer and system service PATH.
 
 The package installer creates or adopts the `burrow` account and installs the service. It does not start it until you connect. To pin a specific release, pass its Node Goblin version (for example `--version 2026.10.19`).
 

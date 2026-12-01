@@ -51,7 +51,9 @@ case "$2" in
 esac
 `, { mode: 0o755 });
     const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, NODE_GOBLIN_VERSION: '2026.10.18.2', FIXTURE: archive, URL_LOG: path.join(tmp, 'urls'), RECEIPT: path.join(tmp, 'receipt'), ARGS_LOG: path.join(tmp, 'args'), EXPECTED_REPOSITORY: authority };
-    const run = (args = [], extra = {}) => spawnSync('sh', [script, ...args], { env: { ...env, ...extra }, encoding: 'utf8' });
+    const run = (args = [], extra = {}) => spawnSync('sh', ['-s', '--', ...args], {
+      env: { ...env, ...extra }, encoding: 'utf8', input: fs.readFileSync(script),
+    });
     const incomplete = run(['--controller', 'host:123']);
     assert.equal(incomplete.status, 2); assert.equal(fs.existsSync(env.URL_LOG), false);
     const invalid = run(['--version', '2026.10.18.0']);
@@ -61,12 +63,12 @@ esac
     const conflicting = run(['--update', '--controller', 'host:123', '--node-id', 'node']);
     assert.equal(conflicting.status, 2);
     assert.equal(fs.existsSync(env.RECEIPT), false);
-    const good = run(['--with-codex', '--with-claude']); assert.equal(good.status, 0, good.stderr);
+    const good = run(['--with-codex', '--install-node', '--with-claude']); assert.equal(good.status, 0, good.stderr);
     assert.equal(fs.readFileSync(env.RECEIPT, 'utf8'), 'source-verified\n');
-    assert.deepEqual(fs.readFileSync(env.ARGS_LOG, 'utf8').trim().split('\n').slice(2), ['--with-codex', '--with-claude']);
-    const updated = run(['--update', '--with-claude', '--with-codex']);
+    assert.deepEqual(fs.readFileSync(env.ARGS_LOG, 'utf8').trim().split('\n').slice(2), ['--install-node', '--with-codex', '--with-claude']);
+    const updated = run(['--update', '--with-claude', '--install-node', '--with-codex']);
     assert.equal(updated.status, 0, updated.stderr);
-    assert.deepEqual(fs.readFileSync(env.ARGS_LOG, 'utf8').trim().split('\n').slice(2), ['--with-codex', '--with-claude']);
+    assert.deepEqual(fs.readFileSync(env.ARGS_LOG, 'utf8').trim().split('\n').slice(2), ['--install-node', '--with-codex', '--with-claude']);
     assert.equal(fs.readFileSync(env.RECEIPT, 'utf8'), 'source-verified\nupdate-and-restart\n');
     assert.doesNotMatch(updated.stdout, /Next:.*configure/);
     for (const repository of ['NightShaman/Node-Goblin', 'GoblinKing-Burrow/Node-Goblin']) {

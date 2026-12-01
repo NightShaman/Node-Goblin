@@ -8,13 +8,14 @@ CONTROLLER=
 NODE_ID=
 TMP=
 UPDATE=false
+INSTALL_NODE=false
 WITH_CODEX=false
 WITH_CLAUDE=false
 WITH_GEMINI=false
 
 usage() {
   cat >&2 <<'EOF'
-usage: install.sh [--version YYYY.MM.DD[.N]] [--controller HOST:PORT] [--node-id ID] [--update] [--with-codex] [--with-claude] [--with-gemini]
+usage: install.sh [--version YYYY.MM.DD[.N]] [--controller HOST:PORT] [--node-id ID] [--update] [--install-node] [--with-codex] [--with-claude] [--with-gemini]
 
 Installs the latest calendar-versioned Mini Node Goblin release by default.
 Controller address and node ID are non-secret and may be supplied now or
@@ -22,11 +23,13 @@ configured later with: sudo node-goblin configure
 
 --update upgrades an existing configured host and restarts its service. Run on
 that host after draining work; service-owned child processes will be stopped.
+--install-node authorizes system-wide Node.js 24 installation on Ubuntu if needed.
 EOF
 }
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --update) UPDATE=true; shift ;;
+    --install-node) INSTALL_NODE=true; shift ;;
     --with-codex) WITH_CODEX=true; shift ;;
     --with-claude) WITH_CLAUDE=true; shift ;;
     --with-gemini) WITH_GEMINI=true; shift ;;
@@ -71,6 +74,7 @@ curl -fsSL "$BASE/$NAME.tar.gz.sha256" -o "$TMP/$NAME.tar.gz.sha256"
 ( cd "$TMP" && sha256sum -c "$NAME.tar.gz.sha256" )
 tar -xzf "$TMP/$NAME.tar.gz" -C "$TMP"
 set --
+[ "$INSTALL_NODE" = false ] || set -- "$@" --install-node
 [ "$WITH_CODEX" = false ] || set -- "$@" --with-codex
 [ "$WITH_CLAUDE" = false ] || set -- "$@" --with-claude
 [ "$WITH_GEMINI" = false ] || set -- "$@" --with-gemini

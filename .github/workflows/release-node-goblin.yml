@@ -29,7 +29,7 @@ jobs:
       - name: Fast development contract gate
         working-directory: gateway
         run: |
-          node --test otel-runtime.test.mjs otel-transport.test.mjs otel-replay-upgrade.test.mjs client.test.mjs process-runner.test.mjs filesystem-runner.test.mjs network-transport.test.mjs protected-e2e.test.mjs test/bootstrap.test.mjs test/development-release-workflow.test.mjs test/update.test.mjs test/windows-manager.test.mjs
+          node --test otel-runtime.test.mjs otel-transport.test.mjs otel-replay-upgrade.test.mjs client.test.mjs process-runner.test.mjs filesystem-runner.test.mjs network-transport.test.mjs protected-e2e.test.mjs test/bootstrap.test.mjs test/development-release-workflow.test.mjs test/update.test.mjs test/linux-installer-node.test.mjs test/windows-manager.test.mjs
           node deploy/set-release-version.mjs "$(cat VERSION)" --check
       - name: Assign calendar version
         id: version
@@ -106,7 +106,7 @@ jobs:
           git push origin "$tag"
           gh release create "$tag" \
             --title "Node Goblin $VERSION (development)" \
-            --notes "Development package $VERSION from source $SOURCE. Windows x64: download the Setup.exe; Node.js is bundled, no terminal or separate runtime install is required. Per-user background operation starts at Windows sign-in only when opted in. Desktop access is separate and off on restart. Installer verification covers GUI pairing, real PowerShell/files, desktop opt-in/revocation, upgrade and uninstall on a disposable standard-user Windows session. The installer is unsigned; Windows may display an unknown-publisher warning. Linux packaging is unchanged. Complete public promotion runs separately." \
+            --notes "Development package $VERSION from source $SOURCE. Windows x64: download the Setup.exe; Node.js is bundled, no terminal or separate runtime install is required. Per-user background operation starts at Windows sign-in only when opted in. Desktop access is separate and off on restart. Installer verification covers GUI pairing, real PowerShell/files, desktop opt-in/revocation, upgrade and uninstall on a disposable standard-user Windows session. The installer is unsigned; Windows may display an unknown-publisher warning. On Ubuntu, the Linux installer can provision Node.js 24 with terminal consent or --install-node. Complete public promotion runs separately." \
             "gateway/dist/node-goblin-$VERSION.tar.gz" \
             "gateway/dist/node-goblin-$VERSION.tar.gz.sha256" \
             "gateway/dist/node-goblin-$VERSION-windows-x64-setup.exe" \

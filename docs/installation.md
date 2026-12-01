@@ -10,7 +10,7 @@ Install the mod on the controller and the host runtime on each execution host. *
 ## Prerequisites
 
 - A working BURROW installation that supports the Core-owned `execution-provider-v1` mod capability
-- Node 24.x available to `/usr/bin/env node` for the system service
+- Node 24.x available on the installer and system service PATH. The installer can provision it on Ubuntu.
 - Python 3 on the host for `node-goblin confirm-pairing`
 - Linux systemd for the packaged host service
 - `curl`, `tar`, `sha256sum`, and standard installation/account utilities (GNU tar is needed when building deterministic releases)
@@ -41,6 +41,10 @@ curl -fsSL https://raw.githubusercontent.com/GoblinKing-Burrow/Node-Goblin/main/
 ```
 
 The command explicitly selects the public release repository rather than relying on the downloaded script’s default. It resolves that repository’s latest Node Goblin release, downloads the archive and checksum, verifies the checksum, and runs the package installer. To select a version, download and review the bootstrap first, then run `sudo env NODE_GOBLIN_REPOSITORY=GoblinKing-Burrow/Node-Goblin sh install.sh --version YYYY.MM.DD` with an actual published version. Optional `--controller HOST:PORT --node-id ID` values must be supplied together; they configure and connect after installation. Keep secrets out of these arguments.
+
+The installer checks the Node.js runtime selected on PATH before changing accounts, services, or Mini's installed files. If Node is missing, broken, or outside 24.x, the Ubuntu installer asks for permission on the controlling terminal, including when the bootstrap is piped into the shell. Answer **Yes** to install or replace Node.js system-wide using the signed NodeSource Node 24 APT repository. The installer checks the selected runtime again before continuing. Answer **No** or close the prompt to exit with manual instructions.
+
+For unattended Ubuntu installation, pass `--install-node` using `sh -s -- --install-node` in the bootstrap pipeline, or append the flag to `sudo sh deploy/install.sh` or `sudo sh deploy/update.sh`. Combine it with `--update` when using the bootstrap to update. This flag authorizes provisioning only when the selected runtime needs it. On other distributions, or if an incompatible Node executable still takes precedence after APT runs, make a working Node.js 24.x available on both the installer and service PATH and rerun. Use `command -v node` and `node --version` to check which runtime is selected. Node provisioning changes system packages and APT configuration outside Mini's package rollback.
 
 For a fully reviewable selected-release installation, download the matching archive and `.sha256` from [Releases](https://github.com/GoblinKing-Burrow/Node-Goblin/releases), verify them, inspect the extracted package, and run its installer:
 
@@ -120,7 +124,7 @@ sh gateway/deploy/install.sh --root "$stage" --skip-account --no-systemd
 BURROW_GATEWAY_ROOT="$stage" "$stage/usr/local/bin/node-goblin" configure controller.example:7443 worker-01
 ```
 
-Staging intentionally avoids account ownership changes. `connect`/`apply` refuse service operations under a staging root unless an explicit test `SYSTEMCTL` override is provided; `status` always refuses a staging root. Do not remove a staging folder until you have confirmed its path and that you no longer need it.
+Staging requires a working Node.js 24.x on PATH and skips system Node provisioning even with `--install-node`. It also avoids account ownership changes. `connect`/`apply` refuse service operations under a staging root unless an explicit test `SYSTEMCTL` override is provided; `status` always refuses a staging root. Do not remove a staging folder until you have confirmed its path and that you no longer need it.
 
 ## Update or uninstall
 
