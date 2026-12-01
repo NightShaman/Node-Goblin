@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import test from 'node:test';
 
 const script = path.resolve('..', 'install.sh');
@@ -78,8 +78,91 @@ esac
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
-test('README public updater and explicit development override remain separate', () => {
-  const readme = fs.readFileSync(path.resolve('..', 'README.md'), 'utf8');
-  assert.ok(readme.includes('https://raw.githubusercontent.com/GoblinKing-Burrow/Node-Goblin/main/install.sh | sudo env NODE_GOBLIN_REPOSITORY=GoblinKing-Burrow/Node-Goblin sh -s -- --update'));
-  assert.ok(readme.includes('sudo env NODE_GOBLIN_REPOSITORY=NightShaman/Node-Goblin'));
+const installUrl = repository => `https://raw.githubusercontent.com/${repository}/main/install.sh`;
+function documentedCommands(file) {
+  return [...fs.readFileSync(path.resolve('..', file), 'utf8').matchAll(/```bash\n([\s\S]*?)```/g)]
+    .map(match => match[1].trim())
+    .filter(command => command.includes('curl -fsSL https://raw.githubusercontent.com/'));
+}
+
+test('documented installers keep sudo before the pipeline and release authorities separate', () => {
+  const commands = documentedCommands('README.md');
+  assert.equal(commands.length, 3);
+  for (const [command, repository, update] of [
+    [commands[0], 'GoblinKing-Burrow/Node-Goblin', false],
+    [commands[1], 'GoblinKing-Burrow/Node-Goblin', true],
+    [commands[2], 'NightShaman/Node-Goblin', true],
+    [documentedCommands('docs/installation.md')[0], 'GoblinKing-Burrow/Node-Goblin', false],
+  ]) {
+    assert.ok(command.startsWith(`sudo env NODE_GOBLIN_REPOSITORY=${repository} sh -c '`), command);
+    assert.ok(command.includes(`curl -fsSL ${installUrl(repository)} | sh -s --`), command);
+    assert.equal(command.includes('--update'), update, command);
+    assert.doesNotMatch(command, /\|\s*sudo\b/);
+    assert.equal(spawnSync('sh', ['-n'], { input: command }).status, 0, command);
+  }
+});
+
+function replyAfterPrompt(command, answer) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('script', ['-qec', command, '/dev/null'], { detached: true });
+    let output = '';
+    let replied = false;
+    let timedOut = false;
+    let replyTimer;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      // script closes its PTY and terminates the command on SIGTERM.
+      child.kill('SIGTERM');
+    }, 6000);
+    const receive = chunk => {
+      output += chunk.toString();
+      if (!replied && output.includes('[y/N]')) {
+        replied = true;
+        replyTimer = setTimeout(() => child.stdin.write(answer), 50);
+      }
+    };
+    child.stdout.on('data', receive);
+    child.stderr.on('data', receive);
+    child.stdin.on('error', () => {}); // The PTY can close immediately after its reply.
+    child.once('error', error => { clearTimeout(timeout); clearTimeout(replyTimer); reject(error); });
+    child.once('close', status => {
+      clearTimeout(timeout);
+      clearTimeout(replyTimer);
+      resolve({ status, output, replied, timedOut });
+    });
+  });
+}
+
+test('documented bootstrap commands receive delayed terminal answers through real sudo', async t => {
+  if (process.platform !== 'linux' || spawnSync('sudo', ['-n', 'true']).status !== 0 ||
+      spawnSync('script', ['--version']).status !== 0) {
+    t.skip('requires Linux, util-linux script, and passwordless sudo; prompt-only, never installs host packages');
+    return;
+  }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'node-goblin-sudo-prompt-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const payload = path.join(tmp, 'prompt.sh');
+  fs.writeFileSync(payload, `. ${JSON.stringify(path.resolve('deploy/package-common.sh'))}
+echo "release-repository=$NODE_GOBLIN_REPOSITORY"
+if confirm_package_node_install; then echo CONSENT_ACCEPTED; else echo CONSENT_DECLINED; fi
+`);
+  const commands = [...documentedCommands('README.md'), ...documentedCommands('docs/installation.md')];
+  for (const [index, original] of commands.entries()) {
+    const repository = original.includes(installUrl('NightShaman/Node-Goblin'))
+      ? 'NightShaman/Node-Goblin' : 'GoblinKing-Burrow/Node-Goblin';
+    // Replace only the network fetch with a harmless prompt-only payload. Keep
+    // the documented sudo/pipeline topology; no APT, install, or service changes.
+    const command = original.replace('sudo ', 'sudo -n ')
+      .replace(`curl -fsSL ${installUrl(repository)}`, `cat ${JSON.stringify(payload)}`);
+    for (const answer of ['Y\n', 'No\n']) {
+      await t.test(`command ${index + 1}: ${answer.trim()}`, async () => {
+        const result = await replyAfterPrompt(command, answer);
+        assert.equal(result.timedOut, false, result.output);
+        assert.equal(result.status, 0, result.output);
+        assert.equal(result.replied, true, result.output);
+        assert.ok(result.output.includes(`release-repository=${repository}`), result.output);
+        assert.match(result.output, answer === 'Y\n' ? /CONSENT_ACCEPTED/ : /CONSENT_DECLINED/);
+      });
+    }
+  }
 });

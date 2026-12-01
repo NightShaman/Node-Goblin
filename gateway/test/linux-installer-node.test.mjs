@@ -102,11 +102,13 @@ for (const [scenario, initial] of [['missing', undefined], ['old', '22.1.0'], ['
   });
 }
 
-test('terminal consent works with separate piped stdin', t => {
-  const result = fixture(t).run({ tty: 'Yes\n' });
-  assert.match(result.output, /Install or replace Node.js system-wide/);
-  assert.match(result.calls, /validated with Node 24/);
-});
+for (const answer of ['Y', 'y', 'Yes', 'yes']) {
+  test(`terminal consent ${answer} works with separate piped stdin`, t => {
+    const result = fixture(t).run({ tty: `${answer}\n` });
+    assert.match(result.output, /Install or replace Node.js system-wide/);
+    assert.match(result.calls, /validated with Node 24/);
+  });
+}
 
 for (const [scenario, tty] of [['declined', 'No\n'], ['EOF', '\x04'], ['no tty despite yes on stdin', undefined]]) {
   test(`manual guidance after ${scenario}`, t => {

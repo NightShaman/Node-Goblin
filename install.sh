@@ -24,6 +24,9 @@ configured later with: sudo node-goblin configure
 --update upgrades an existing configured host and restarts its service. Run on
 that host after draining work; service-owned child processes will be stopped.
 --install-node authorizes system-wide Node.js 24 installation on Ubuntu if needed.
+For interactive use, run a downloaded script with sudo, or put sudo before the
+whole download pipeline (sudo sh -c 'curl ... | sh -s --'). Piping curl directly
+into sudo can prevent the Node.js prompt from receiving terminal input.
 EOF
 }
 while [ "$#" -gt 0 ]; do
