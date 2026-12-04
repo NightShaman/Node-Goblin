@@ -63,12 +63,12 @@ esac
     const conflicting = run(['--update', '--controller', 'host:123', '--node-id', 'node']);
     assert.equal(conflicting.status, 2);
     assert.equal(fs.existsSync(env.RECEIPT), false);
-    const good = run(['--with-codex', '--install-node', '--with-claude']); assert.equal(good.status, 0, good.stderr);
+    const good = run(['--with-codex', '--install-node', '--with-claude', '--with-antigravity']); assert.equal(good.status, 0, good.stderr);
     assert.equal(fs.readFileSync(env.RECEIPT, 'utf8'), 'source-verified\n');
-    assert.deepEqual(fs.readFileSync(env.ARGS_LOG, 'utf8').trim().split('\n').slice(2), ['--install-node', '--with-codex', '--with-claude']);
-    const updated = run(['--update', '--with-claude', '--install-node', '--with-codex']);
+    assert.deepEqual(fs.readFileSync(env.ARGS_LOG, 'utf8').trim().split('\n').slice(2), ['--install-node', '--with-codex', '--with-claude', '--with-antigravity']);
+    const updated = run(['--update', '--with-claude', '--install-node', '--with-codex', '--with-antigravity']);
     assert.equal(updated.status, 0, updated.stderr);
-    assert.deepEqual(fs.readFileSync(env.ARGS_LOG, 'utf8').trim().split('\n').slice(2), ['--install-node', '--with-codex', '--with-claude']);
+    assert.deepEqual(fs.readFileSync(env.ARGS_LOG, 'utf8').trim().split('\n').slice(2), ['--install-node', '--with-codex', '--with-claude', '--with-antigravity']);
     assert.equal(fs.readFileSync(env.RECEIPT, 'utf8'), 'source-verified\nupdate-and-restart\n');
     assert.doesNotMatch(updated.stdout, /Next:.*configure/);
     for (const repository of ['NightShaman/Node-Goblin', 'GoblinKing-Burrow/Node-Goblin']) {
