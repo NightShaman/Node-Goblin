@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { statSync, accessSync, mkdirSync, writeFileSync, readFileSync, readdirSync, constants } from 'node:fs';
+import { statSync, accessSync, mkdirSync, writeFileSync, readFileSync, readdirSync, lstatSync, rmSync, constants } from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 
@@ -15,6 +15,45 @@ function findExecutable(env, override, name) {
 export function codexExecutable(env = process.env) { return findExecutable(env, env.BURROW_CODEX_EXECUTABLE, 'codex'); }
 export function claudeExecutable(env = process.env) { return findExecutable(env, env.BURROW_CLAUDE_EXECUTABLE, 'claude'); }
 export function geminiExecutable(env = process.env) { return findExecutable(env, env.BURROW_GEMINI_EXECUTABLE, 'gemini'); }
+
+const privateProcessMethods = new Set([
+  ...['codex', 'claude', 'gemini', 'antigravity'].flatMap(runtime => ['open', 'write', 'read', 'close'].map(action => `${runtime}.${action}`)),
+  'antigravity.login', 'antigravity.status', 'antigravity.clear-sign-in',
+]);
+export const isPrivateProcessMethod = method => privateProcessMethods.has(method);
+
+// Static error codes can cross the private RPC boundary; filesystem and spawn
+// errors must not disclose paths, environment, or raw CLI output.
+export class AntigravityError extends Error {}
+const agyMarker = cwd => path.join(cwd, '.burrow-oauth-enrolled');
+const agyEnvKeys = ['PATH','LANG','LC_ALL','LC_CTYPE','TZ','TERM','TMPDIR','SSL_CERT_FILE','SSL_CERT_DIR','HTTPS_PROXY','HTTP_PROXY','NO_PROXY','https_proxy','http_proxy','no_proxy'];
+function antigravityProfile(stateDir, create = true) {
+  if (process.platform !== 'linux') throw new AntigravityError('antigravity_platform_unsupported');
+  if (typeof stateDir !== 'string' || !path.isAbsolute(stateDir)) throw new AntigravityError('antigravity_profile_unavailable');
+  const root = path.join(stateDir, 'antigravity');
+  const cwd = path.join(root, 'default');
+  for (const dir of [root, cwd]) {
+    try {
+      if (create) {
+        try { mkdirSync(dir, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+      }
+      const stat = lstatSync(dir);
+      if (!stat.isDirectory() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid()) throw new Error();
+    } catch (error) {
+      if (!create && error.code === 'ENOENT') return null;
+      throw new AntigravityError('antigravity_profile_unavailable');
+    }
+  }
+  const childEnv = Object.fromEntries(agyEnvKeys.filter(key => typeof process.env[key] === 'string').map(key => [key, process.env[key]]));
+  // Match Core's CLI-owned Linux HOME and XDG layout, without inheriting
+  // ambient auth, desktop, or gateway/controller credentials.
+  return { cwd, env: { ...childEnv, HOME: cwd, XDG_CONFIG_HOME: path.join(cwd, '.config'),
+    XDG_DATA_HOME: path.join(cwd, '.local', 'share'), XDG_CACHE_HOME: path.join(cwd, '.cache') } };
+}
+
+export function antigravityExecutable(env = process.env) {
+  return process.platform === 'linux' ? findExecutable(env, env.BURROW_ANTIGRAVITY_EXECUTABLE, 'agy') : null;
+}
 
 // Accept only the headless JSONL contract, never arbitrary CLI flags or env.
 export function validateClaudeInvocation({ args, token } = {}) {
@@ -114,29 +153,54 @@ function terminateTree(entry, signal = 'SIGTERM') {
 // telemetry or raw diagnostics. Gemini returns bounded redacted diagnostic text
 // only through this private authenticated RPC, never public evidence.
 export class CodexProcesses {
-  constructor({ executable = () => codexExecutable(), claudeExecutable: resolveClaude = () => claudeExecutable(), geminiExecutable: resolveGemini = () => geminiExecutable(), spawnProcess = spawn } = {}) {
-    this.executable = executable; this.claudeExecutable = resolveClaude; this.geminiExecutable = resolveGemini; this.spawnProcess = spawnProcess; this.sessions = new Map();
+  constructor({ executable = () => codexExecutable(), claudeExecutable: resolveClaude = () => claudeExecutable(), geminiExecutable: resolveGemini = () => geminiExecutable(), stateDir, spawnProcess = spawn } = {}) {
+    this.executable = executable; this.claudeExecutable = resolveClaude; this.geminiExecutable = resolveGemini; this.spawnProcess = spawnProcess; this.stateDir = stateDir; this.sessions = new Map();
   }
   async handle(method, params, owner) {
     if (!owner?.connectionId) throw new Error('codex_authenticated_transport_required');
-    const runtime = method.split('.')[0];
-    if (!['codex', 'claude', 'gemini'].some(name => ['open', 'write', 'read', 'close'].some(action => method === `${name}.${action}`))) throw new Error('codex_method_invalid');
-    method = method.replace(/^(claude|gemini)\./, 'codex.');
+    if (!isPrivateProcessMethod(method)) throw new Error('codex_method_invalid');
+    const [runtime, action] = method.split('.');
+    const stateDir = this.stateDir ?? process.env.BURROW_GATEWAY_STATE_DIR;
+    if (runtime === 'antigravity' && action === 'status') {
+      let status = 'not_configured';
+      try {
+        if (!antigravityExecutable()) throw new Error();
+        const { cwd } = antigravityProfile(stateDir);
+        if (lstatSync(agyMarker(cwd), { throwIfNoEntry: false })?.isFile()) status = 'signed_in';
+      } catch { status = 'cli_unavailable'; }
+      return { ok: true, status };
+    }
+    if (runtime === 'antigravity' && action === 'clear-sign-in') {
+      const profile = antigravityProfile(stateDir, false);
+      try { if (profile) rmSync(agyMarker(profile.cwd), { force: true }); }
+      catch { throw new AntigravityError('antigravity_status_clear_failed'); }
+      return { ok: true };
+    }
     const id = params.operationId;
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error('codex_operation_invalid');
     let entry = this.sessions.get(id);
     if (entry && (entry.owner !== owner.connectionId || entry.runtime !== runtime)) throw new Error('codex_owner_invalid');
-    if (method === 'codex.open') {
+    if (action === 'open' || action === 'login') {
       if (entry || this.sessions.size >= 8) throw new Error('codex_session_limit_or_conflict');
-      if (typeof params.cwd !== 'string' || params.cwd.length > 4096 || !path.isAbsolute(params.cwd)
-        || !statSync(params.cwd).isDirectory()) throw new Error('codex_cwd_invalid');
-      const args = runtime === 'claude' ? validateClaudeInvocation(params) : runtime === 'gemini' ? validateGeminiInvocation(params) : ['app-server', '--listen', 'stdio://'];
-      const executable = runtime === 'claude' ? this.claudeExecutable() : runtime === 'gemini' ? this.geminiExecutable() : this.executable();
-      if (!executable) throw new Error('codex_unavailable');
+      const agy = runtime === 'antigravity';
+      const login = action === 'login';
+      if (agy && Object.keys(params).some(key => key !== 'operationId' && (login || key !== 'cwd'))) throw new AntigravityError('antigravity_invocation_invalid');
+      if (login && this.activeLogin) throw new AntigravityError('antigravity_login_in_progress');
+      if (!login && (typeof params.cwd !== 'string' || params.cwd.length > 4096 || !path.isAbsolute(params.cwd)
+        || !statSync(params.cwd, { throwIfNoEntry: false })?.isDirectory())) throw new Error('codex_cwd_invalid');
+      const profile = agy ? antigravityProfile(stateDir) : null;
+      const args = agy ? (login ? ['acp', '--login'] : ['acp', '--stdio', '--dangerously-skip-permissions'])
+        : runtime === 'claude' ? validateClaudeInvocation(params) : runtime === 'gemini' ? validateGeminiInvocation(params) : ['app-server', '--listen', 'stdio://'];
+      const executable = agy ? antigravityExecutable() : runtime === 'claude' ? this.claudeExecutable() : runtime === 'gemini' ? this.geminiExecutable() : this.executable();
+      if (!executable) {
+        if (agy) throw new AntigravityError('antigravity_executable_unavailable');
+        throw new Error('codex_unavailable');
+      }
       const codexHome = process.env.CODEX_HOME || (process.env.BURROW_GATEWAY_STATE_DIR ? path.join(process.env.BURROW_GATEWAY_STATE_DIR, 'codex') : null);
       if (runtime === 'codex' && codexHome) mkdirSync(codexHome, { recursive: true, mode: 0o700 });
       let env;
-      if (runtime === 'claude') {
+      if (agy) env = profile.env;
+      else if (runtime === 'claude') {
         env = { ...process.env };
         for (const key of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CODE_|CLAUDECODE$)/.test(key)) delete env[key];
         // Service accounts may have /nonexistent as their login home. Keep CLI
@@ -166,14 +230,20 @@ export class CodexProcesses {
         }
       } else if (codexHome) env = { ...process.env, CODEX_HOME: codexHome };
       const child = this.spawnProcess(executable, args, {
-        cwd: params.cwd, ...(env ? { env } : {}), stdio: ['pipe', 'pipe', 'pipe'], shell: false, detached: process.platform !== 'win32',
+        cwd: login ? profile.cwd : params.cwd, ...(env ? { env } : {}), stdio: ['pipe', 'pipe', 'pipe'], shell: false, detached: process.platform !== 'win32',
       });
-      entry = { child, identity: process.platform === 'linux' ? linuxProcess(child.pid)?.start : null, runtime, owner: owner.connectionId, data: '', bytes: 0, done: false, decoder: new StringDecoder('utf8') };
+      entry = { child, identity: process.platform === 'linux' ? linuxProcess(child.pid)?.start : null, runtime, owner: owner.connectionId, login, submitted: false, data: '', done: false };
       this.sessions.set(id, entry);
-      child.stdout.on('data', chunk => {
-        entry.data += entry.decoder.write(chunk); entry.bytes = Buffer.byteLength(entry.data);
-        if (entry.bytes > 8 * 1024 * 1024) this.destroy(id);
-      });
+      if (login) this.activeLogin = entry;
+      const destroy = () => { if (this.sessions.get(id) === entry) this.destroy(id); };
+      const stdoutDecoder = new StringDecoder('utf8');
+      const append = data => {
+        if (this.sessions.get(id) !== entry) return;
+        entry.data += data;
+        if (Buffer.byteLength(entry.data) > 8 * 1024 * 1024) destroy();
+      };
+      child.stdout.on('data', chunk => append(stdoutDecoder.write(chunk)));
+      if (login) { entry.timer = setTimeout(destroy, 10 * 60_000); entry.timer.unref?.(); }
       // Assemble complete lines before redacting so chunk-split keys cannot leak.
       // Drop oversized/structured tool lines rather than forwarding raw payloads.
       let diagnosticLine = '', droppingDiagnostic = false;
@@ -187,6 +257,9 @@ export class CodexProcesses {
         diagnosticLine = ''; droppingDiagnostic = false;
       };
       child.stderr.on('data', chunk => {
+        // Login challenges may be printed to either stream. Never mix ACP
+        // diagnostics into the executor's protocol stream.
+        if (login) { append(diagnosticDecoder.write(chunk)); return; }
         if (runtime !== 'gemini') return;
         for (const part of diagnosticDecoder.write(chunk).split(/(?<=\n)/)) {
           if (!droppingDiagnostic) diagnosticLine += part;
@@ -194,24 +267,45 @@ export class CodexProcesses {
           if (part.endsWith('\n')) retainLine();
         }
       });
-      for (const stream of [child.stdin, child.stdout, child.stderr]) stream.on('error', () => this.destroy(id));
+      for (const stream of [child.stdin, child.stdout, child.stderr]) stream.on('error', destroy);
       child.on('error', error => {
         if (runtime === 'gemini') entry.processError = sanitize(error?.message);
-        else this.destroy(id);
+        else destroy();
       });
-      child.on('close', (code, signal) => { if (runtime === 'gemini') { diagnosticLine += diagnosticDecoder.end(); retainLine(); } entry.done = true; entry.exitCode = code; entry.signal = signal; clearTimeout(entry.timer); if (this.sessions.get(id) === entry) { entry.timer = setTimeout(() => this.destroy(id), 60_000); entry.timer.unref?.(); } });
+      child.on('close', (code, signal) => {
+        if (this.activeLogin === entry) this.activeLogin = null;
+        append(stdoutDecoder.end());
+        if (login) append(diagnosticDecoder.end());
+        if (runtime === 'gemini') { diagnosticLine += diagnosticDecoder.end(); retainLine(); }
+        if (this.sessions.get(id) !== entry) return;
+        if (login && code === 0 && !signal && !entry.cancelling && entry.submitted) {
+          try { writeFileSync(agyMarker(profile.cwd), '', { flag: 'wx', mode: 0o600 }); }
+          catch (error) { if (error.code !== 'EEXIST') code = 1; }
+        }
+        entry.done = true; entry.exitCode = code; entry.signal = signal;
+        clearTimeout(entry.timer);
+        entry.timer = setTimeout(destroy, 60_000); entry.timer.unref?.();
+      });
       return { operationId: id };
     }
     if (!entry) {
-      if (method === 'codex.close') return { operationId: id, closed: true };
+      if (action === 'close') return { operationId: id, closed: true };
       throw new Error('codex_session_missing');
     }
-    if (method === 'codex.write') {
-      if (entry.done || typeof params.data !== 'string' || Buffer.byteLength(params.data) > 128 * 1024) throw new Error('codex_write_invalid');
-      await new Promise((resolve, reject) => entry.child.stdin.write(params.data, error => error ? reject(new Error('codex_write_failed')) : resolve()));
+    if (action === 'write') {
+      if (entry.done || (entry.login && entry.cancelling) || typeof params.data !== 'string' || Buffer.byteLength(params.data) > 128 * 1024) throw new Error('codex_write_invalid');
+      await new Promise((resolve, reject) => entry.child.stdin.write(params.data, error => {
+        if (error) {
+          if (entry.login && this.sessions.get(id) === entry) this.destroy(id);
+          reject(new Error('codex_write_failed'));
+        } else {
+          if (entry.login && params.data.trim()) entry.submitted = true;
+          resolve();
+        }
+      }));
       return { operationId: id, written: true };
     }
-    if (method === 'codex.read') {
+    if (action === 'read') {
       // Character bound is below frame byte bound even for four-byte UTF-8.
       let end = Math.min(entry.data.length, 32 * 1024);
       if (end < entry.data.length && /[\uD800-\uDBFF]/.test(entry.data[end - 1])) end--;
@@ -222,7 +316,7 @@ export class CodexProcesses {
       if (done) { clearTimeout(entry.timer); this.sessions.delete(id); }
       return { operationId: id, data, done, ...(runtime === 'gemini' ? { stderr, ...(entry.processError ? { processError: entry.processError } : {}) } : {}), ...(done ? { exitCode: entry.exitCode, signal: entry.signal } : {}) };
     }
-    if (method === 'codex.close') {
+    if (action === 'close') {
       if (params.signal != null && !['SIGTERM', 'SIGKILL'].includes(params.signal)) throw new Error('codex_signal_invalid');
       if (params.signal) {
         terminateTree(entry, params.signal);

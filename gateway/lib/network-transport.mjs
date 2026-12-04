@@ -109,7 +109,7 @@ export class OutboundGatewayTransport extends EventEmitter {
     this.handshakeTimeoutMs = Math.max(1, Number(handshakeTimeoutMs) || 60_000);
     this.tlsConnect = tlsConnect;
     this.output = CLOSED_OUTPUT;
-    this.daemon = daemon || new GatewayDaemon({ output: this.output, identity: { transport: 'tls-jsonl-outbound' } });
+    this.daemon = daemon || new GatewayDaemon({ output: this.output, stateDir, identity: { transport: 'tls-jsonl-outbound' } });
     this.daemon.output = this.output;
     this.daemon.identity.transport = 'tls-jsonl-outbound';
     const stopDaemon = this.daemon.stop.bind(this.daemon);

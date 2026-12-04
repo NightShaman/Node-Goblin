@@ -1,4 +1,4 @@
-import { CodexProcesses, codexExecutable, claudeExecutable, geminiExecutable } from './codex-process.mjs';
+import { CodexProcesses, codexExecutable, claudeExecutable, geminiExecutable, AntigravityError, isPrivateProcessMethod } from './codex-process.mjs';
 import { boundOutputFrame, boundCompletedOutcome } from './output-frame.mjs';
 import readline from 'node:readline';
 import { readFileSync } from 'node:fs';
@@ -15,7 +15,7 @@ import { desktopErrorCodes, desktopRequest } from './windows-desktop.mjs';
 import { collectHostMetadata } from './host-metadata.mjs';
 
 export class GatewayDaemon {
-  constructor({ input = process.stdin, output = process.stdout, error = process.stderr, now = () => Date.now(), journal = new OperationJournal(), identity = {}, telemetry = null, desktop = null } = {}) {
+  constructor({ input = process.stdin, output = process.stdout, error = process.stderr, now = () => Date.now(), journal = new OperationJournal(), stateDir, identity = {}, telemetry = null, desktop = null } = {}) {
     this.input = input;
     this.output = output;
     this.error = error;
@@ -30,7 +30,7 @@ export class GatewayDaemon {
     };
     this.telemetry = telemetry || createGatewayTelemetry({ version: RELEASE_VERSION });
     this.controllers = new Map();
-    this.codex = new CodexProcesses();
+    this.codex = new CodexProcesses({ stateDir });
     this.desktop = desktop;
     this.rl = null;
     this.stopping = false;
@@ -48,11 +48,11 @@ export class GatewayDaemon {
     if (!message || typeof message !== 'object') throw new Error('invalid_message');
     const method = String(message.method ?? '');
     const params = message.params && typeof message.params === 'object' ? message.params : {};
-    if (/^(codex|claude|gemini)\./.test(method)) {
+    if (isPrivateProcessMethod(method)) {
       try {
         const result = await this.codex.handle(method, params, this.secureTransportContext);
         send({ type: 'response', requestId: message.id ?? null, ok: true, result });
-      } catch { this.sendProtocolError(message.id ?? null, 'codex_transport_failed', {}, send); }
+      } catch (error) { this.sendProtocolError(message.id ?? null, error instanceof AntigravityError ? error.message : 'codex_transport_failed', {}, send); }
       return;
     }
     if (method === 'desktop.execute') {
