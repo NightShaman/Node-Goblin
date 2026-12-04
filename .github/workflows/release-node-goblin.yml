@@ -29,7 +29,7 @@ jobs:
       - name: Fast development contract gate
         working-directory: gateway
         run: |
-          node --test otel-runtime.test.mjs otel-transport.test.mjs otel-replay-upgrade.test.mjs client.test.mjs process-runner.test.mjs filesystem-runner.test.mjs network-transport.test.mjs protected-e2e.test.mjs test/bootstrap.test.mjs test/development-release-workflow.test.mjs test/update.test.mjs test/linux-installer-node.test.mjs test/windows-manager.test.mjs
+          node --test antigravity-transport.test.mjs otel-runtime.test.mjs otel-transport.test.mjs otel-replay-upgrade.test.mjs client.test.mjs process-runner.test.mjs filesystem-runner.test.mjs network-transport.test.mjs protected-e2e.test.mjs test/bootstrap.test.mjs test/development-release-workflow.test.mjs test/update.test.mjs test/linux-installer-node.test.mjs test/windows-manager.test.mjs
           node deploy/set-release-version.mjs "$(cat VERSION)" --check
       - name: Assign calendar version
         id: version

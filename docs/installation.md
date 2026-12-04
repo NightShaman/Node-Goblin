@@ -174,3 +174,9 @@ The current mod manifest declares this managed skill. Automatic mod-managed deli
 ### Optional Gemini CLI
 
 The current bootstrap, package installer and updater also accept `--with-gemini`. It installs `@google/gemini-cli@latest` under the same prefix, verifies that launcher with `--version`, and retains the successful opt-in for future updates. npm is required; Gemini is not installed by default. CLI upgrades remain outside Node Goblin package rollback. `BURROW_GEMINI_EXECUTABLE` can select an absolute executable. Compatible Core must configure an eligible API-key connection and Gemini native minion harness; executable discovery alone does not prove successful inference. The child uses private state under `$BURROW_GATEWAY_STATE_DIR/gemini` when configured and receives the selected key transiently, not through installer arguments or a gateway credential setting.
+
+### Antigravity Minions (Linux)
+
+Install Google's official [`agy` CLI](https://antigravity.google/docs/cli) on the gateway host. Use a service-visible path (such as `/usr/local/bin/agy`) or set `BURROW_ANTIGRAVITY_EXECUTABLE` to the absolute path in the gateway environment. The CLI is not bundled with Node Goblin. Confirm the gateway service account can run `agy --version`; a CLI installed under a desktop user's private home is not necessarily available to the gateway. No Gemini API key or separate OAuth listener is needed.
+
+In a compatible Burrow build, open **Settings → Minions**, choose this execution host under **Antigravity execution host**, and sign in with Google. The gateway stores that host's tokens and native sessions in its private `antigravity/default` state directory. Do not copy the profile into another host or include it in support bundles. A Minion and its follow-ups run on their original assigned host. Windows gateway Antigravity execution is not supported by this release.
