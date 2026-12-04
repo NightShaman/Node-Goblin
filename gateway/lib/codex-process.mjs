@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
-import { statSync, accessSync, mkdirSync, writeFileSync, readFileSync, readdirSync, lstatSync, rmSync, constants } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { statSync, accessSync, mkdirSync, writeFileSync, readFileSync, readdirSync, lstatSync, rmSync, renameSync, constants } from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 
@@ -18,38 +19,56 @@ export function geminiExecutable(env = process.env) { return findExecutable(env,
 
 const privateProcessMethods = new Set([
   ...['codex', 'claude', 'gemini', 'antigravity'].flatMap(runtime => ['open', 'write', 'read', 'close'].map(action => `${runtime}.${action}`)),
-  'antigravity.login', 'antigravity.status', 'antigravity.clear-sign-in',
 ]);
 export const isPrivateProcessMethod = method => privateProcessMethods.has(method);
 
 // Static error codes can cross the private RPC boundary; filesystem and spawn
 // errors must not disclose paths, environment, or raw CLI output.
 export class AntigravityError extends Error {}
-const agyMarker = cwd => path.join(cwd, '.burrow-oauth-enrolled');
 const agyEnvKeys = ['PATH','LANG','LC_ALL','LC_CTYPE','TZ','TERM','TMPDIR','SSL_CERT_FILE','SSL_CERT_DIR','HTTPS_PROXY','HTTP_PROXY','NO_PROXY','https_proxy','http_proxy','no_proxy'];
-function antigravityProfile(stateDir, create = true) {
+function antigravityProfile(stateDir, profileKey) {
   if (process.platform !== 'linux') throw new AntigravityError('antigravity_platform_unsupported');
-  if (typeof stateDir !== 'string' || !path.isAbsolute(stateDir)) throw new AntigravityError('antigravity_profile_unavailable');
+  if (typeof stateDir !== 'string' || !path.isAbsolute(stateDir) || !/^[a-f0-9]{64}$/.test(profileKey)) throw new AntigravityError('antigravity_profile_unavailable');
   const root = path.join(stateDir, 'antigravity');
-  const cwd = path.join(root, 'default');
+  const cwd = path.join(root, profileKey);
   for (const dir of [root, cwd]) {
     try {
-      if (create) {
-        try { mkdirSync(dir, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
-      }
+      try { mkdirSync(dir, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
       const stat = lstatSync(dir);
       if (!stat.isDirectory() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid()) throw new Error();
-    } catch (error) {
-      if (!create && error.code === 'ENOENT') return null;
-      throw new AntigravityError('antigravity_profile_unavailable');
-    }
+    } catch { throw new AntigravityError('antigravity_profile_unavailable'); }
   }
   const childEnv = Object.fromEntries(agyEnvKeys.filter(key => typeof process.env[key] === 'string').map(key => [key, process.env[key]]));
   // Match Core's CLI-owned Linux HOME and XDG layout, without inheriting
   // ambient auth, desktop, or gateway/controller credentials.
-  return { cwd, env: { ...childEnv, HOME: cwd, XDG_CONFIG_HOME: path.join(cwd, '.config'),
+  return { cwd, credentialPath: path.join(cwd, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), env: { ...childEnv, HOME: cwd, XDG_CONFIG_HOME: path.join(cwd, '.config'),
     XDG_DATA_HOME: path.join(cwd, '.local', 'share'), XDG_CACHE_HOME: path.join(cwd, '.cache') } };
 }
+
+function stageAntigravityCredential(profile, credential) {
+  if (typeof credential !== 'string' || Buffer.byteLength(credential) > 64 * 1024) throw new AntigravityError('antigravity_credential_invalid');
+  let parsed;
+  try { parsed = JSON.parse(credential); } catch { throw new AntigravityError('antigravity_credential_invalid'); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !parsed.token || typeof parsed.token !== 'object' || Array.isArray(parsed.token)
+    || typeof parsed.token.access_token !== 'string' || !parsed.token.access_token || typeof parsed.token.token_type !== 'string'
+    || !Object.hasOwn(parsed.token, 'expiry') || !Object.hasOwn(parsed.token, 'expires_in')) throw new AntigravityError('antigravity_credential_invalid');
+  if (typeof parsed.token.refresh_token !== 'string' || !parsed.token.refresh_token) throw new AntigravityError('antigravity_auth_required');
+  const dir = path.dirname(profile.credentialPath);
+  for (const part of [path.join(profile.cwd, '.gemini'), dir]) {
+    try { mkdirSync(part, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw new AntigravityError('antigravity_profile_unavailable'); }
+    const st = lstatSync(part);
+    if (!st.isDirectory() || st.isSymbolicLink() || (st.mode & 0o077) || st.uid !== process.getuid()) throw new AntigravityError('antigravity_profile_unavailable');
+  }
+  const staged = path.join(dir, `.agy-credential-${randomUUID()}`);
+  try {
+    const old = lstatSync(profile.credentialPath, { throwIfNoEntry: false });
+    if (old && (!old.isFile() || old.uid !== process.getuid() || old.nlink !== 1)) throw new Error();
+    writeFileSync(staged, credential, { flag: 'wx', mode: 0o600 });
+    renameSync(staged, profile.credentialPath);
+  } catch { throw new AntigravityError('antigravity_profile_unavailable'); }
+  finally { rmSync(staged, { force: true }); }
+}
+function removeAntigravityCredential(profile) { try { rmSync(profile.credentialPath, { force: true }); } catch {} }
 
 export function antigravityExecutable(env = process.env) {
   return process.platform === 'linux' ? findExecutable(env, env.BURROW_ANTIGRAVITY_EXECUTABLE, 'agy') : null;
@@ -154,42 +173,26 @@ function terminateTree(entry, signal = 'SIGTERM') {
 // only through this private authenticated RPC, never public evidence.
 export class CodexProcesses {
   constructor({ executable = () => codexExecutable(), claudeExecutable: resolveClaude = () => claudeExecutable(), geminiExecutable: resolveGemini = () => geminiExecutable(), stateDir, spawnProcess = spawn } = {}) {
-    this.executable = executable; this.claudeExecutable = resolveClaude; this.geminiExecutable = resolveGemini; this.spawnProcess = spawnProcess; this.stateDir = stateDir; this.sessions = new Map();
+    this.executable = executable; this.claudeExecutable = resolveClaude; this.geminiExecutable = resolveGemini; this.spawnProcess = spawnProcess; this.stateDir = stateDir; this.sessions = new Map(); this.activeAntigravityProfiles = new Set();
   }
   async handle(method, params, owner) {
     if (!owner?.connectionId) throw new Error('codex_authenticated_transport_required');
     if (!isPrivateProcessMethod(method)) throw new Error('codex_method_invalid');
     const [runtime, action] = method.split('.');
     const stateDir = this.stateDir ?? process.env.BURROW_GATEWAY_STATE_DIR;
-    if (runtime === 'antigravity' && action === 'status') {
-      let status = 'not_configured';
-      try {
-        if (!antigravityExecutable()) throw new Error();
-        const { cwd } = antigravityProfile(stateDir);
-        if (lstatSync(agyMarker(cwd), { throwIfNoEntry: false })?.isFile()) status = 'signed_in';
-      } catch { status = 'cli_unavailable'; }
-      return { ok: true, status };
-    }
-    if (runtime === 'antigravity' && action === 'clear-sign-in') {
-      const profile = antigravityProfile(stateDir, false);
-      try { if (profile) rmSync(agyMarker(profile.cwd), { force: true }); }
-      catch { throw new AntigravityError('antigravity_status_clear_failed'); }
-      return { ok: true };
-    }
     const id = params.operationId;
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error('codex_operation_invalid');
     let entry = this.sessions.get(id);
     if (entry && (entry.owner !== owner.connectionId || entry.runtime !== runtime)) throw new Error('codex_owner_invalid');
-    if (action === 'open' || action === 'login') {
+    if (action === 'open') {
       if (entry || this.sessions.size >= 8) throw new Error('codex_session_limit_or_conflict');
       const agy = runtime === 'antigravity';
-      const login = action === 'login';
-      if (agy && Object.keys(params).some(key => key !== 'operationId' && (login || key !== 'cwd'))) throw new AntigravityError('antigravity_invocation_invalid');
-      if (login && this.activeLogin) throw new AntigravityError('antigravity_login_in_progress');
-      if (!login && (typeof params.cwd !== 'string' || params.cwd.length > 4096 || !path.isAbsolute(params.cwd)
-        || !statSync(params.cwd, { throwIfNoEntry: false })?.isDirectory())) throw new Error('codex_cwd_invalid');
-      const profile = agy ? antigravityProfile(stateDir) : null;
-      const args = agy ? (login ? ['acp', '--login'] : ['acp', '--stdio', '--dangerously-skip-permissions'])
+      if (agy && (Object.keys(params).sort().join(',') !== 'credential,cwd,operationId,profileKey' || typeof params.profileKey !== 'string' || !/^[a-f0-9]{64}$/.test(params.profileKey))) throw new AntigravityError('antigravity_invocation_invalid');
+      if (typeof params.cwd !== 'string' || params.cwd.length > 4096 || !path.isAbsolute(params.cwd)
+        || !statSync(params.cwd, { throwIfNoEntry: false })?.isDirectory()) throw new Error('codex_cwd_invalid');
+      const profile = agy ? antigravityProfile(stateDir, params.profileKey) : null;
+      if (agy && this.activeAntigravityProfiles.has(params.profileKey)) throw new AntigravityError('antigravity_profile_in_use');
+      const args = agy ? ['acp', '--stdio', '--dangerously-skip-permissions']
         : runtime === 'claude' ? validateClaudeInvocation(params) : runtime === 'gemini' ? validateGeminiInvocation(params) : ['app-server', '--listen', 'stdio://'];
       const executable = agy ? antigravityExecutable() : runtime === 'claude' ? this.claudeExecutable() : runtime === 'gemini' ? this.geminiExecutable() : this.executable();
       if (!executable) {
@@ -199,7 +202,11 @@ export class CodexProcesses {
       const codexHome = process.env.CODEX_HOME || (process.env.BURROW_GATEWAY_STATE_DIR ? path.join(process.env.BURROW_GATEWAY_STATE_DIR, 'codex') : null);
       if (runtime === 'codex' && codexHome) mkdirSync(codexHome, { recursive: true, mode: 0o700 });
       let env;
-      if (agy) env = profile.env;
+      if (agy) {
+        stageAntigravityCredential(profile, params.credential);
+        this.activeAntigravityProfiles.add(params.profileKey);
+        env = profile.env;
+      }
       else if (runtime === 'claude') {
         env = { ...process.env };
         for (const key of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CODE_|CLAUDECODE$)/.test(key)) delete env[key];
@@ -229,12 +236,12 @@ export class CodexProcesses {
           env.GEMINI_CLI_SYSTEM_SETTINGS_PATH = settingsPath;
         }
       } else if (codexHome) env = { ...process.env, CODEX_HOME: codexHome };
-      const child = this.spawnProcess(executable, args, {
-        cwd: login ? profile.cwd : params.cwd, ...(env ? { env } : {}), stdio: ['pipe', 'pipe', 'pipe'], shell: false, detached: process.platform !== 'win32',
-      });
-      entry = { child, identity: process.platform === 'linux' ? linuxProcess(child.pid)?.start : null, runtime, owner: owner.connectionId, login, submitted: false, data: '', done: false };
+      let child;
+      try { child = this.spawnProcess(executable, args, {
+        cwd: params.cwd, ...(env ? { env } : {}), stdio: ['pipe', 'pipe', 'pipe'], shell: false, detached: process.platform !== 'win32',
+      }); } catch (error) { if (!agy) throw error; removeAntigravityCredential(profile); this.activeAntigravityProfiles.delete(params.profileKey); throw new AntigravityError('antigravity_cli_spawn_failed'); }
+      entry = { child, identity: process.platform === 'linux' ? linuxProcess(child.pid)?.start : null, runtime, owner: owner.connectionId, profile, profileKey: params.profileKey, data: '', done: false };
       this.sessions.set(id, entry);
-      if (login) this.activeLogin = entry;
       const destroy = () => { if (this.sessions.get(id) === entry) this.destroy(id); };
       const stdoutDecoder = new StringDecoder('utf8');
       const append = data => {
@@ -243,7 +250,6 @@ export class CodexProcesses {
         if (Buffer.byteLength(entry.data) > 8 * 1024 * 1024) destroy();
       };
       child.stdout.on('data', chunk => append(stdoutDecoder.write(chunk)));
-      if (login) { entry.timer = setTimeout(destroy, 10 * 60_000); entry.timer.unref?.(); }
       // Assemble complete lines before redacting so chunk-split keys cannot leak.
       // Drop oversized/structured tool lines rather than forwarding raw payloads.
       let diagnosticLine = '', droppingDiagnostic = false;
@@ -257,9 +263,8 @@ export class CodexProcesses {
         diagnosticLine = ''; droppingDiagnostic = false;
       };
       child.stderr.on('data', chunk => {
-        // Login challenges may be printed to either stream. Never mix ACP
-        // diagnostics into the executor's protocol stream.
-        if (login) { append(diagnosticDecoder.write(chunk)); return; }
+        // Antigravity diagnostics are intentionally not returned over RPC.
+        if (agy) return;
         if (runtime !== 'gemini') return;
         for (const part of diagnosticDecoder.write(chunk).split(/(?<=\n)/)) {
           if (!droppingDiagnostic) diagnosticLine += part;
@@ -273,15 +278,10 @@ export class CodexProcesses {
         else destroy();
       });
       child.on('close', (code, signal) => {
-        if (this.activeLogin === entry) this.activeLogin = null;
         append(stdoutDecoder.end());
-        if (login) append(diagnosticDecoder.end());
         if (runtime === 'gemini') { diagnosticLine += diagnosticDecoder.end(); retainLine(); }
+        if (agy) { removeAntigravityCredential(profile); this.activeAntigravityProfiles.delete(entry.profileKey); }
         if (this.sessions.get(id) !== entry) return;
-        if (login && code === 0 && !signal && !entry.cancelling && entry.submitted) {
-          try { writeFileSync(agyMarker(profile.cwd), '', { flag: 'wx', mode: 0o600 }); }
-          catch (error) { if (error.code !== 'EEXIST') code = 1; }
-        }
         entry.done = true; entry.exitCode = code; entry.signal = signal;
         clearTimeout(entry.timer);
         entry.timer = setTimeout(destroy, 60_000); entry.timer.unref?.();
@@ -293,13 +293,12 @@ export class CodexProcesses {
       throw new Error('codex_session_missing');
     }
     if (action === 'write') {
-      if (entry.done || (entry.login && entry.cancelling) || typeof params.data !== 'string' || Buffer.byteLength(params.data) > 128 * 1024) throw new Error('codex_write_invalid');
+      if (entry.done || typeof params.data !== 'string' || Buffer.byteLength(params.data) > 128 * 1024) throw new Error('codex_write_invalid');
       await new Promise((resolve, reject) => entry.child.stdin.write(params.data, error => {
         if (error) {
-          if (entry.login && this.sessions.get(id) === entry) this.destroy(id);
+          if (entry.runtime === 'antigravity' && this.sessions.get(id) === entry) this.destroy(id);
           reject(new Error('codex_write_failed'));
         } else {
-          if (entry.login && params.data.trim()) entry.submitted = true;
           resolve();
         }
       }));
@@ -319,6 +318,7 @@ export class CodexProcesses {
     if (action === 'close') {
       if (params.signal != null && !['SIGTERM', 'SIGKILL'].includes(params.signal)) throw new Error('codex_signal_invalid');
       if (params.signal) {
+        if (entry.profile) removeAntigravityCredential(entry.profile);
         terminateTree(entry, params.signal);
       } else entry.child.stdin.end();
       return { operationId: id, closed: entry.done };
@@ -328,6 +328,7 @@ export class CodexProcesses {
   destroy(id) {
     const entry = this.sessions.get(id); if (!entry) return;
     this.sessions.delete(id); clearTimeout(entry.timer); entry.data = '';
+    if (entry.profile) removeAntigravityCredential(entry.profile);
     if (!entry.done) terminateTree(entry);
     entry.done = true;
   }

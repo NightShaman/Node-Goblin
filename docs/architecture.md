@@ -93,7 +93,7 @@ Core storage implementation and encryption guarantees are outside this repositor
 
 ## Native minion transport
 
-The execution provider also exposes private `codexRpc` for `codex.*` app-server, `claude.*` headless JSONL `gemini.*` headless stream-JSON and `antigravity.*` ACP and sign-in sessions. All use the already authenticated TLS channel, with no additional listener. They are connection-owned processes, not journaled shell/filesystem operations. Disconnect destroys them; native operation replay does not use the ordinary journal or Archive. Host metadata advertises Codex, Claude and Gemini CLI availability. Antigravity exposes its sign-in and availability state through the private RPC. See [native transport contracts](protocol.md#private-codex-app-server-transport).
+The execution provider also exposes private `codexRpc` for `codex.*` app-server, `claude.*` headless JSONL, `gemini.*` headless stream-JSON and `antigravity.*` ACP sessions. All use the already authenticated TLS channel, with no additional listener. They are connection-owned processes, not journaled shell/filesystem operations. Disconnect destroys them; native operation replay does not use the ordinary journal or Archive. Host metadata advertises Codex, Claude and Gemini CLI availability. Antigravity credentials are staged privately for each active process. See [native transport contracts](protocol.md#private-codex-app-server-transport).
 
 ## Source references
 

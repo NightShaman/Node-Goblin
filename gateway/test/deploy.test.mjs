@@ -69,15 +69,17 @@ test('Antigravity opt-in verifies official manifest digest and persists across f
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'burrow-antigravity-provision-'));
   const root = path.join(tmp, 'root'), bin = path.join(tmp, 'bin'), log = path.join(tmp, 'curl.log');
   fs.mkdirSync(bin);
-  const payload = path.join(tmp, 'payload');
-  fs.writeFileSync(payload, '#!/bin/sh\necho "agy test-version"\n');
+  const binary = path.join(tmp, 'antigravity');
+  const payload = path.join(tmp, 'payload.tar.gz');
+  fs.writeFileSync(binary, '#!/bin/sh\necho 1.2.3\n');
+  assert.equal(spawnSync('tar', ['-czf', payload, '-C', tmp, 'antigravity']).status, 0);
   const digest = crypto.createHash('sha512').update(fs.readFileSync(payload)).digest('hex');
   const manifest = path.join(tmp, 'manifest.json');
-  fs.writeFileSync(manifest, JSON.stringify({ version: 'test', url: 'https://storage.googleapis.com/test/agy', sha512: digest }));
+  fs.writeFileSync(manifest, JSON.stringify({ version: '1.2.3', url: 'https://storage.googleapis.com/antigravity-public/antigravity-cli/test/agy', sha512: digest }));
   fs.writeFileSync(path.join(bin, 'curl'), `#!/bin/sh
 set -eu
 url= out=
-while [ "$#" -gt 0 ]; do case "$1" in -o) out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
+while [ "$#" -gt 0 ]; do case "$1" in --connect-timeout|--max-time) shift 2 ;; -o) out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
 printf '%s\n' "$url" >> "$CURL_LOG"
 case "$url" in */manifests/linux_amd64.json) cp "$MANIFEST" "$out" ;; https://storage.googleapis.com/*) cp "$PAYLOAD" "$out" ;; *) exit 2 ;; esac
 `, { mode: 0o755 });
@@ -87,13 +89,13 @@ case "$url" in */manifests/linux_amd64.json) cp "$MANIFEST" "$out" ;; https://st
     const marker = path.join(root, 'opt/burrow-host-gateway/.with-antigravity');
     let result = stage(['--with-antigravity']); assert.equal(result.status, 0, result.stderr);
     assert.equal(fs.existsSync(marker), true);
-    assert.equal(fs.readFileSync(path.join(root, 'usr/local/bin/agy'), 'utf8'), fs.readFileSync(payload, 'utf8'));
+    assert.equal(fs.readFileSync(path.join(root, 'usr/local/bin/agy'), 'utf8'), fs.readFileSync(binary, 'utf8'));
     fs.rmSync(log);
     result = stage(); assert.equal(result.status, 0, result.stderr);
     assert.equal(fs.existsSync(marker), true);
     assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 2);
     const badManifest = path.join(tmp, 'bad-manifest.json');
-    fs.writeFileSync(badManifest, JSON.stringify({ version: 'bad', url: 'https://storage.googleapis.com/test/agy', sha512: '0'.repeat(128) }));
+    fs.writeFileSync(badManifest, JSON.stringify({ version: '1.2.3', url: 'https://storage.googleapis.com/antigravity-public/antigravity-cli/test/agy', sha512: '0'.repeat(128) }));
     result = stage(['--with-antigravity'], { MANIFEST: badManifest });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /checksum did NOT match/);

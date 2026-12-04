@@ -140,21 +140,19 @@ if [ "$WITH_ANTIGRAVITY" = true ]; then
   AGY_TMP=$(mktemp -d)
   trap 'rm -rf "$AGY_TMP"' EXIT
   AGY_MANIFEST_URL="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_${AGY_ARCH}.json"
-  curl -fsSL "$AGY_MANIFEST_URL" -o "$AGY_TMP/manifest.json"
-  node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(typeof m.url!=="string"||!/^https:\/\//.test(m.url)||typeof m.sha512!=="string"||!/^[a-fA-F0-9]{128}$/.test(m.sha512)) process.exit(1); process.stdout.write(m.url+String.fromCharCode(10)+m.sha512)' "$AGY_TMP/manifest.json" > "$AGY_TMP/metadata" || { echo "Invalid official Antigravity release manifest" >&2; exit 1; }
+  curl -fsS --connect-timeout 15 --max-time 45 "$AGY_MANIFEST_URL" -o "$AGY_TMP/manifest.json"
+  node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const u=new URL(m.url); if(u.origin!=="https://storage.googleapis.com"||!u.pathname.startsWith("/antigravity-public/antigravity-cli/")||u.username||u.password||!/^\d+\.\d+\.\d+$/.test(m.version)||!/^[a-fA-F0-9]{128}$/.test(m.sha512)) process.exit(1); process.stdout.write(u.href+"\n"+m.sha512+"\n"+m.version)' "$AGY_TMP/manifest.json" > "$AGY_TMP/metadata" || { echo "Invalid official Antigravity release manifest" >&2; exit 1; }
   AGY_URL=$(sed -n '1p' "$AGY_TMP/metadata")
   AGY_SHA512=$(sed -n '2p' "$AGY_TMP/metadata")
-  case "$AGY_URL" in https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/*|https://storage.googleapis.com/*) ;; *) echo "Unexpected Antigravity artifact host" >&2; exit 1 ;; esac
-  curl -fsSL "$AGY_URL" -o "$AGY_TMP/agy"
-  printf '%s  %s\n' "$AGY_SHA512" "$AGY_TMP/agy" | sha512sum -c -
+  AGY_VERSION=$(sed -n '3p' "$AGY_TMP/metadata")
+  curl -fsS --connect-timeout 15 --max-time 120 "$AGY_URL" -o "$AGY_TMP/agy.tar.gz"
+  printf '%s  %s\n' "$AGY_SHA512" "$AGY_TMP/agy.tar.gz" | sha512sum -c -
+  tar -xOzf "$AGY_TMP/agy.tar.gz" antigravity > "$AGY_TMP/agy"
+  chmod 0700 "$AGY_TMP/agy"
+  [ "$(HOME="$AGY_TMP" "$AGY_TMP/agy" --version)" = "$AGY_VERSION" ] || { echo "Installed Antigravity launcher verification failed" >&2; exit 1; }
   mkdir -p "$AGY_ROOT/bin"
-  if tar -tzf "$AGY_TMP/agy" >/dev/null 2>&1; then
-    tar -xzf "$AGY_TMP/agy" -C "$AGY_TMP" antigravity
-    install -m 0755 "$AGY_TMP/antigravity" "$AGY_ROOT/bin/agy"
-  else
-    install -m 0755 "$AGY_TMP/agy" "$AGY_ROOT/bin/agy"
-  fi
-  "$AGY_ROOT/bin/agy" --version || { echo "Installed Antigravity launcher verification failed" >&2; exit 1; }
+  install -m 0755 "$AGY_TMP/agy" "$AGY_ROOT/bin/agy"
+  echo "Installed Antigravity $AGY_VERSION"
 fi
 INSTALL_DIR=$(root_path /opt/burrow-host-gateway)
 CONFIG_DIR=$(root_path /etc/burrow-host-gateway)
@@ -255,7 +253,7 @@ if [ "$RESTART" = true ]; then
 fi
 switched=false
 service_stopped=false
- [ -z "${AGY_TMP:-}" ] || rm -rf "$AGY_TMP"
+[ -z "${AGY_TMP:-}" ] || rm -rf "$AGY_TMP"
 trap - EXIT HUP INT TERM
 rm -rf "$transaction"
 if [ "$RESTART" = true ]; then
