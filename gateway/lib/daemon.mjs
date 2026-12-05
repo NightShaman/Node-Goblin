@@ -1,4 +1,4 @@
-import { CodexProcesses, codexExecutable, claudeExecutable, geminiExecutable, AntigravityError, isPrivateProcessMethod } from './codex-process.mjs';
+import { CodexProcesses, codexExecutable, claudeExecutable, geminiExecutable, antigravityExecutable, AntigravityError, isPrivateProcessMethod } from './codex-process.mjs';
 import { boundOutputFrame, boundCompletedOutcome } from './output-frame.mjs';
 import readline from 'node:readline';
 import { readFileSync } from 'node:fs';
@@ -67,7 +67,7 @@ export class GatewayDaemon {
       return;
     }
     if (method === 'hello') {
-      send({ type: 'response', requestId: message.id ?? null, ok: true, result: { ...this.identity, host: { ...collectHostMetadata(), codex: { available: Boolean(codexExecutable()), protocol: 1 }, claude: { available: Boolean(claudeExecutable()), protocol: 1 }, gemini: { available: Boolean(geminiExecutable()), protocol: 1 } } } });
+      send({ type: 'response', requestId: message.id ?? null, ok: true, result: { ...this.identity, host: { ...collectHostMetadata(), codex: { available: Boolean(codexExecutable()), protocol: 1 }, claude: { available: Boolean(claudeExecutable()), protocol: 1 }, gemini: { available: Boolean(geminiExecutable()), protocol: 1 }, antigravity: { available: Boolean(antigravityExecutable()), protocol: 1 } } } });
       return;
     }
     if (method === 'health') {

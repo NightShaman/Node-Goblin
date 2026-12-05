@@ -61,7 +61,9 @@ test('runtime capabilities preserve only availability and protocol at controller
   const { normalizeHostMetadata } = await import('./lib/host-metadata.mjs');
   const host = normalizeHostMetadata({ hostname: 'node', platform: 'linux', addresses: [],
     gemini: { protocol: 1, available: true, apiKey: 'must-not-survive' },
+    antigravity: { protocol: 1, available: true, credential: 'must-not-survive' },
     claude: { protocol: 1, available: true, token: 'must-not-survive' }, codex: { protocol: 1, available: 'truthy' } });
+  assert.deepEqual(host.antigravity, { available: true, protocol: 1 });
   assert.deepEqual(host.gemini, { available: true, protocol: 1 });
   assert.deepEqual(host.claude, { available: true, protocol: 1 });
   assert.deepEqual(host.codex, { available: false, protocol: 1 });
@@ -72,4 +74,20 @@ test('runtime capabilities preserve only availability and protocol at controller
   assert.equal(typeof responses[0].result.host.gemini.available, 'boolean');
   assert.equal(responses[0].result.host.claude.protocol, 1);
   assert.equal(typeof responses[0].result.host.claude.available, 'boolean');
+});
+
+
+test('Antigravity hello reports only an executable supported on this host', async t => {
+  const prior = process.env.BURROW_ANTIGRAVITY_EXECUTABLE;
+  t.after(() => { if (prior === undefined) delete process.env.BURROW_ANTIGRAVITY_EXECUTABLE; else process.env.BURROW_ANTIGRAVITY_EXECUTABLE = prior; });
+  const { normalizeHostMetadata } = await import('./lib/host-metadata.mjs');
+  const daemon = new GatewayDaemon({ telemetry: { async shutdown() {} } });
+  const hello = async (executable) => {
+    process.env.BURROW_ANTIGRAVITY_EXECUTABLE = executable;
+    let host;
+    await daemon.handle({ method: 'hello' }, result => { host = normalizeHostMetadata(result.result.host); });
+    return host.antigravity;
+  };
+  assert.deepEqual(await hello('non-absolute-path'), { protocol: 1, available: false });
+  assert.deepEqual(await hello(process.execPath), { protocol: 1, available: process.platform === 'linux' });
 });
