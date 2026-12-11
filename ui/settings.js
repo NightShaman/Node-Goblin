@@ -55,25 +55,26 @@ export const settingsContribution = Object.freeze({
 export async function createSettingsContribution(context) {
   const [controllerResult, pairingResult, trustResult, gatewayResult] = await Promise.all([
     context.api('/controller'),
-    context.api('/pairings?limit=50'),
-    context.api('/gateway-trust'),
+    context.api('/pairings?limit=50&actions=1'),
+    context.api('/gateway-trust?actions=1'),
     context.api('/gateways'),
   ]);
   const pairings = Array.isArray(pairingResult?.pairings) ? pairingResult.pairings : [];
-  const items = pairings.map((pairing) => {
+  const items = pairings.map((pairing, index) => {
+    const key = pairing.actionKey;
     const gateway = pairing.gateway || {};
     const id = String(pairing.gatewayId || pairing.id || gateway.id || 'pending-node');
     const name = String(gateway.name || pairing.gatewayId || pairing.controllerId || id);
     const code = String(pairing.pairingCode || pairing.code || 'Unavailable');
     return {
-      id,
+      id: `pending-${index}-${key}`,
       label: name,
       description: 'Pending Node Goblin pairing request.',
       meta: `Code: ${code}`,
       detail: `Requested ${pairing.requestedAt ? new Date(pairing.requestedAt).toLocaleString() : '—'} · Expires ${pairing.expiresAt ? new Date(pairing.expiresAt).toLocaleString() : '—'}`,
       actions: [
-        { id: `approve-pairing:${id}`, label: 'Approve', tone: 'primary', confirm: 'Approve this Node Goblin? Approval enables host execution.' },
-        { id: `reject-pairing:${id}`, label: 'Reject', tone: 'danger', confirm: 'Reject this Node Goblin pairing?' },
+        { id: `approve-pairing:${key}`, label: 'Approve', tone: 'primary', confirm: 'Approve this Node Goblin? Approval enables host execution.' },
+        { id: `reject-pairing:${key}`, label: 'Reject', tone: 'danger', confirm: 'Reject this Node Goblin pairing?' },
       ],
     };
   });
@@ -108,7 +109,8 @@ export async function createSettingsContribution(context) {
       { id: 'clear-tls', label: 'Clear TLS', tone: 'danger', confirm: 'Clear TLS credentials? Restart regenerates the certificate; key-paired hosts may need verified unpair/re-pair. The controller cannot diagnose remote pin mismatches.' },
     ],
   };
-  const gatewayItems = trusted.map((item) => {
+  const gatewayItems = trusted.map((item, index) => {
+    const key = item.actionKey;
     const connection = live.find((candidate) => candidate.gatewayId === item.gatewayId);
     const connected = Boolean(connection?.connected);
     const revoked = Boolean(item.revoked) && !connected;
@@ -116,7 +118,7 @@ export async function createSettingsContribution(context) {
     const method = String(item.method || 'hmac').toLowerCase();
     const usesEd25519 = method === 'ed25519';
     return {
-      id: String(item.gatewayId),
+      id: `trusted-${index}-${key}`,
       label: String(item.gatewayId),
       description: usesEd25519
         ? 'Ed25519 key-paired gateway. Shared-secret replacement does not apply.'
@@ -133,16 +135,16 @@ export async function createSettingsContribution(context) {
       ...(usesEd25519 ? {} : {
         editLabel: 'Replace legacy HMAC credentials',
         fields: [
-          { id: `rotate-controller:${item.gatewayId}`, label: 'Controller ID', value: String(item.controllerId || 'controller') },
-          { id: `rotate-secret:${item.gatewayId}`, label: 'New legacy HMAC secret', control: 'password', description: 'Update the legacy HMAC gateway to match and restart Burrow after saving.' },
+          { id: `rotate-controller:${key}`, label: 'Controller ID', value: String(item.controllerId || 'controller') },
+          { id: `rotate-secret:${key}`, label: 'New legacy HMAC secret', control: 'password', description: 'Update the legacy HMAC gateway to match and restart Burrow after saving.' },
         ],
       }),
       actions: [
         ...(usesEd25519 ? [] : [
-          { id: `rotate-gateway:${item.gatewayId}`, label: 'Save legacy HMAC secret', tone: 'primary', confirm: `Replace legacy HMAC credentials for ${item.gatewayId}? Update the gateway to match and restart Burrow.` },
+          { id: `rotate-gateway:${key}`, label: 'Save legacy HMAC secret', tone: 'primary', confirm: `Replace legacy HMAC credentials for ${item.gatewayId}? Update the gateway to match and restart Burrow.` },
         ]),
         ...(revoked ? [] : [
-          { id: `revoke-gateway:${item.gatewayId}`, label: 'Revoke', tone: 'danger', confirm: `Revoke ${item.gatewayId}? It will no longer be allowed to execute after Burrow restarts.` },
+          { id: `revoke-gateway:${key}`, label: 'Revoke', tone: 'danger', confirm: `Revoke ${item.gatewayId}? It will no longer be allowed to execute after Burrow restarts.` },
         ]),
       ],
     };
@@ -349,17 +351,35 @@ async function handleExecutionAction(actionId, values, context) {
   return save({ executionTargets: executionTargets.map((entry) => entry === target ? { ...target, workspaceRoot } : entry), defaultExecutionTargetId });
 }
 
+// Resolve against a fresh inventory, not a positional index or module cache.
+// The server rechecks this same key inside its serialized trust mutation.
+async function currentGateway(key, pending = false) {
+  const stale = new Error('Gateway changed or ambiguous. Refresh Settings.');
+  if (!/^[a-f0-9]{64}$/.test(key)) throw stale;
+  const path = pending ? 'pairings' : 'gateway-trust';
+  const response = await fetch(`/api/mods/node-goblin/${path}?actions=1`, { cache: 'no-store' });
+  if (!response.ok) throw stale;
+  const rows = (await response.json())[pending ? 'pairings' : 'gateways'];
+  const matches = rows?.filter(row => row.actionKey === key);
+  const id = matches?.[0]?.gatewayId;
+  if (!id || matches.length !== 1 || rows.filter(row => row.gatewayId === id).length !== 1) throw stale;
+  return id;
+}
+
 export async function handleSettingsAction(actionId, values, context) {
   if (actionId.startsWith('revoke-gateway:')) {
-    const gatewayId = actionId.slice('revoke-gateway:'.length);
-    await fetch(`/api/mods/node-goblin/gateway-trust/${encodeURIComponent(gatewayId)}`, { method: 'DELETE' }).then(async (response) => {
+    const key = actionId.slice('revoke-gateway:'.length);
+    const gatewayId = await currentGateway(key);
+    await fetch(`/api/mods/node-goblin/gateway-trust/${encodeURIComponent(gatewayId)}?actionKey=${key}`, { method: 'DELETE' }).then(async (response) => {
       if (!response.ok) throw new Error((await response.text()) || `Gateway revoke failed (${response.status}).`);
     });
     return;
   }
   if (actionId.startsWith('approve-pairing:') || actionId.startsWith('reject-pairing:')) {
-    const [operation, gatewayId] = actionId.split(':');
-    await fetch(`/api/mods/node-goblin/pairings/${encodeURIComponent(gatewayId)}/${operation === 'approve-pairing' ? 'approve' : 'reject'}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).then(async (response) => {
+    const operation = actionId.slice(0, actionId.indexOf(':'));
+    const key = actionId.slice(operation.length + 1);
+    const gatewayId = await currentGateway(key, true);
+    await fetch(`/api/mods/node-goblin/pairings/${encodeURIComponent(gatewayId)}/${operation === 'approve-pairing' ? 'approve' : 'reject'}?actionKey=${key}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).then(async (response) => {
       if (!response.ok) throw new Error((await response.text()) || `Pairing action failed (${response.status}).`);
     });
     return;
@@ -378,11 +398,12 @@ export async function handleSettingsAction(actionId, values, context) {
   }
   if (actionId === 'enroll-gateway' || actionId.startsWith('rotate-gateway:')) {
     const rotating = actionId.startsWith('rotate-gateway:');
-    const id = rotating ? actionId.slice('rotate-gateway:'.length) : String(values['enroll-gateway-id'] || '').trim();
-    const controllerId = String(values[rotating ? `rotate-controller:${id}` : 'enroll-controller-id'] || 'controller').trim() || 'controller';
-    const secret = String(values[rotating ? `rotate-secret:${id}` : 'enroll-secret'] || '');
+    const key = actionId.slice('rotate-gateway:'.length);
+    const id = rotating ? await currentGateway(key) : String(values['enroll-gateway-id'] || '').trim();
+    const controllerId = String(values[rotating ? `rotate-controller:${key}` : 'enroll-controller-id'] || 'controller').trim() || 'controller';
+    const secret = String(values[rotating ? `rotate-secret:${key}` : 'enroll-secret'] || '');
     if (!id || !secret) throw new Error('Gateway ID and enrollment secret are required.');
-    await fetch(`/api/mods/node-goblin/gateway-trust/${encodeURIComponent(id)}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ controllerId, secret }) }).then(async (response) => { if (!response.ok) throw await settingsActionError(response, 'Gateway enrollment failed'); });
+    await fetch(`/api/mods/node-goblin/gateway-trust/${encodeURIComponent(id)}${rotating ? `?actionKey=${key}` : ''}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ controllerId, secret }) }).then(async (response) => { if (!response.ok) throw await settingsActionError(response, 'Gateway enrollment failed'); });
     return;
   }
   if (actionId === 'clear-tls') {

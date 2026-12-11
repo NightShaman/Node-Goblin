@@ -46,7 +46,7 @@ export function mountArchive({ root, api, date = '' }) {
   const head = el('header'), scope = el('p', '', 'ng-muted'), windowNotice = el('p', WINDOW_NOTICE, 'ng-muted');
   head.append(el('h2', 'Node Goblin operations'), scope, windowNotice);
   const form = el('form');
-  const gatewayLabel = el('label', 'Gateway ID'), gatewayInput = el('input'); gatewayInput.type = 'text'; gatewayInput.maxLength = 128;
+  const gatewayLabel = el('label', 'Gateway ID'), gatewayInput = el('input'); gatewayInput.type = 'text';
   gatewayLabel.append(gatewayInput);
   const queryLabel = el('label', 'Search metadata'), queryInput = el('input'); queryInput.type = 'search'; queryInput.maxLength = 200;
   queryLabel.append(queryInput);

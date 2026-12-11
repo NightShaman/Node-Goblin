@@ -163,3 +163,15 @@ test('unmount aborts, blocks later updates and detached controls, and ignores la
     });
   }
 });
+
+test('exact gateway filter preserves full paired and legacy identities', async () => {
+  await fixture(async () => page(), async ({ root, calls }) => {
+    const input = root.descendants().find(node => node.tagName === 'input');
+    for (const id of ['X'.repeat(254) + '.', 'Legacy_' + 'x'.repeat(300)]) {
+      assert.ok(input.maxLength == null || input.maxLength < 0 || input.maxLength >= id.length);
+      input.value = id;
+      root.descendants().find(node => node.tagName === 'form').fire('submit'); await flush();
+      assert.equal(calls.at(-1).params.get('gatewayId'), id);
+    }
+  });
+});

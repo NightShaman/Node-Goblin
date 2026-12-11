@@ -62,3 +62,19 @@ export function normalizeHostMetadata(value) {
   addresses.sort((a, b) => ['lan-candidate','unknown','vpn','container'].indexOf(a.interfaceKind) - ['lan-candidate','unknown','vpn','container'].indexOf(b.interfaceKind));
   return { hostname, platform, addresses, ...Object.fromEntries(['codex', 'claude', 'gemini', 'antigravity'].filter(name => value[name]?.protocol === 1).map(name => [name, { available: value[name].available === true, protocol: 1 }])) };
 }
+
+// The transport allows 8,192 serialized units. UTF-8 byte accounting also
+// covers non-ASCII text. Coverage refers to the normalized report, not the OS.
+export function boundedHostDescription(host, observedAt) {
+  const description = { ...host, observedAt };
+  const fits = () => Buffer.byteLength(JSON.stringify(description)) <= 8192;
+  if (fits()) return description;
+  description.addresses = [...host.addresses];
+  description.addressCoverage = { partial: true, reported: host.addresses.length };
+  // Normalization caps the input at 64 and puts preferred interfaces first.
+  while (description.addresses.length) {
+    description.addresses.pop();
+    if (fits()) return description;
+  }
+  return null;
+}

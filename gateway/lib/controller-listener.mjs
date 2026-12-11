@@ -2,7 +2,7 @@ import { isPrivateProcessMethod } from './codex-process.mjs';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import tls from 'node:tls';
-import { normalizeHostMetadata } from './host-metadata.mjs';
+import { boundedHostDescription, normalizeHostMetadata } from './host-metadata.mjs';
 import { controllerIdentity, pairingCode, verifyPairing, validPairingIdentity, validPending, boundedPending, MAX_PENDING_PAIRINGS } from './pairing.mjs';
 
 const AUTH_CONTEXT = 'burrow-host-gateway-auth-v1';
@@ -537,7 +537,7 @@ export class GatewayControllerListener extends EventEmitter {
       if (this.liveGateway(gatewayId) !== connection || connection.state !== 'ready'
         || result?.response?.ok !== true) return null;
       const host = normalizeHostMetadata(result.response.result?.host);
-      return host ? { ...host, observedAt: new Date().toISOString() } : null;
+      return host ? boundedHostDescription(host, new Date().toISOString()) : null;
     } catch { return null; }
     finally { clearTimeout(timer); }
   }

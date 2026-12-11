@@ -355,7 +355,7 @@ test('concurrent different-gateway approvals retain membership and restart crede
   assert.deepEqual([...restarted.listener.gatewayRecords.keys()].sort(), ['one', 'two']);
 });
 
-for (const interruption of ['disconnect', 'reject', 'revoke']) test(`approval interrupted by ${interruption} cannot leave trusted restart state`, async () => {
+for (const interruption of ['disconnect', 'reject', 'revoke', 'settings-reject']) test(`approval interrupted by ${interruption} cannot leave trusted restart state`, async () => {
   const f = await trustFixture(); const { socket } = f.pair('node');
   const originalSet = f.secrets.set; let release; let entered;
   const blocked = new Promise((resolve) => { entered = resolve; });
@@ -366,12 +366,18 @@ for (const interruption of ['disconnect', 'reject', 'revoke']) test(`approval in
   const approval = f.service.approvePairing('node');
   await blocked;
   let mutation;
+  if (interruption === 'settings-reject') {
+    const [row] = await f.service.settingsRows('pending');
+    mutation = f.service.rejectPairing('node', row.actionKey);
+  }
   if (interruption === 'disconnect') socket.destroy();
   if (interruption === 'reject') mutation = f.service.rejectPairing('node');
   if (interruption === 'revoke') mutation = f.service.revokeGateway('node');
   release();
   await assert.rejects(approval, /pairing_persistence_failed/);
-  await mutation;
+  // Rollback revoked the challenge; the queued action must not adopt another.
+  if (interruption === 'settings-reject') await assert.rejects(mutation, /gateway_action_stale/);
+  else await mutation;
   assert.equal(socket.writes.some((m) => m.type === 'auth.ok'), false);
   const restarted = await trustFixture(f);
   assert.equal(restarted.listener.gatewayRecords.has('node'), false);
@@ -928,4 +934,51 @@ test('controller dispatch sanitizer retains fixed categories and rejects arbitra
     await assert.rejects(controller.executeProcess({ operationId: code, targetId: 'host', process: { command: 'true' } }), error =>
       error.code === code && error.message === code && error.reason === undefined && !JSON.stringify(error).includes('secret'));
   }
+});
+
+test('Settings trust snapshots reject stale same-ID replacement and duplicate identities without touching peers', async () => {
+  const value = await readyHarness();
+  const route = name => value.routes.get(name);
+  const params = { gatewayId: 'Host.' + 'X'.repeat(249) + '_' };
+  const list = async () => (await route('GET /gateway-trust')({ query: { actions: '1' } })).gateways;
+  const put = route('PUT /gateway-trust/:gatewayId');
+  const remove = route('DELETE /gateway-trust/:gatewayId');
+  const body = { secret: 'fixture' };
+  await put({ params: { gatewayId: 'healthy' }, body });
+  await put({ params, body });
+  const [healthy, long] = await list();
+  assert.match(long.actionKey, /^[a-f0-9]{64}$/);
+  const query = { actionKey: long.actionKey };
+  await put({ params, query, body: { secret: 'replacement' } });
+  await assert.rejects(remove({ params, query }), /gateway_action_stale/);
+  await assert.rejects(put({ params, query, body }), /gateway_action_stale/);
+  assert.equal(value.secretValues.get(`controller.gateway.${params.gatewayId}`), 'replacement');
+  const current = (await list())[1];
+  const rows = value.values.get('controllerGateways');
+  rows.push({ ...rows[1] });
+  await assert.rejects(remove({ params, query: { actionKey: current.actionKey } }), /gateway_action_stale/);
+  rows.pop();
+  await remove({ params, query: { actionKey: current.actionKey } });
+  assert.deepEqual(await list(), [healthy]);
+});
+
+test('pending action cannot approve or reject a replacement challenge for the same ID', async () => {
+  const h = harness();
+  await h.settings.set('controller', { enabled: true, host: '127.0.0.1', port: 7443 });
+  await h.secrets.set('controller.tls.key', 'fixture'); await h.secrets.set('controller.tls.cert', 'fixture');
+  const row = { gatewayId: 'Host.name-', controllerId: 'control', status: 'pending', publicKey: 'synthetic', nonce: 'first' };
+  let writes = 0;
+  const listener = { on() {}, listen() {}, close() {}, listPending: () => [row], preparePendingApproval: () => row,
+    commitPendingApproval() { writes++; return true; }, rejectPending() { writes++; return row; } };
+  const service = await createControllerService({ ...h, listenerFactory: () => listener });
+  try {
+    const [first] = await service.settingsRows('pending');
+    row.nonce = 'second';
+    await assert.rejects(service.approvePairing(row.gatewayId, first.actionKey), /gateway_action_stale/);
+    await assert.rejects(async () => service.rejectPairing(row.gatewayId, first.actionKey), /gateway_action_stale/);
+    assert.equal(writes, 0);
+    const [current] = await service.settingsRows('pending');
+    await service.approvePairing(row.gatewayId, current.actionKey);
+    assert.equal(writes, 1);
+  } finally { await service.close(); }
 });

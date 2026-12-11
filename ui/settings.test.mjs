@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSettingsContribution, formatGatewayTimestamp, handleSettingsAction, settingsContribution, settingsSections } from './settings.js';
 
+const key = 'a'.repeat(64);
+const pending = () => Response.json({ pairings: [{ gatewayId: 'gateway /?#', actionKey: key }] });
 function settingsContext(gateways) {
   return {
     agents: [{ id: 'smatchet', name: 'Smatchet', executionEnvironment: { kind: 'local', workspaceRoot: '/workspace' } }],
-    api: async path => path === '/gateway-trust' ? { gateways } : {},
+    api: async path => path === '/gateway-trust?actions=1' ? { gateways } : {},
   };
 }
 
@@ -21,7 +23,7 @@ test('falls back to the raw value when a gateway timestamp is invalid', () => {
 });
 
 test('legacy HMAC gateways expose clearly labelled credential forms and assignments use the form-inventory contract', async () => {
-  const contribution = await createSettingsContribution(settingsContext([{ gatewayId: 'Hatchet', controllerId: 'control-a', approved: true, method: 'hmac' }]));
+  const contribution = await createSettingsContribution(settingsContext([{ gatewayId: 'Hatchet', actionKey: key, controllerId: 'control-a', approved: true, method: 'hmac' }]));
   const section = contribution.sections.find(section => section.id === 'gateways');
   assert.equal(section.layout, 'form-inventory');
   assert.equal(section.actions[0].label, 'Enroll legacy HMAC gateway');
@@ -38,10 +40,10 @@ test('legacy HMAC gateways expose clearly labelled credential forms and assignme
 
   const original = globalThis.fetch;
   const calls = [];
-  globalThis.fetch = async (url, options) => { calls.push({ url, options }); return { ok: true }; };
+  globalThis.fetch = async (url, options) => { if (!options.method) return Response.json({ gateways: [{ gatewayId: 'Hatchet', actionKey: key }] }); calls.push({ url, options }); return { ok: true }; };
   try {
-    await handleSettingsAction('rotate-gateway:Hatchet', { 'rotate-controller:Hatchet': 'control-a', 'rotate-secret:Hatchet': 'test-only' });
-    assert.equal(calls[0].url, '/api/mods/node-goblin/gateway-trust/Hatchet');
+    await handleSettingsAction(section.items[0].actions[0].id, { [`rotate-controller:${key}`]: 'control-a', [`rotate-secret:${key}`]: 'test-only' });
+    assert.equal(calls[0].url, `/api/mods/node-goblin/gateway-trust/Hatchet?actionKey=${key}`);
     assert.deepEqual(JSON.parse(calls[0].options.body), { controllerId: 'control-a', secret: 'test-only' });
   } finally { globalThis.fetch = original; }
 });
@@ -59,14 +61,14 @@ test('Ed25519 gateways identify their method without exposing shared-secret repl
 
 test('method-specific Ed25519 conflict is displayed as a clean credential explanation', async () => {
   const original = globalThis.fetch;
-  globalThis.fetch = async () => ({
+  globalThis.fetch = async (_, options) => !options.method ? Response.json({ gateways: [{ gatewayId: 'KeyGoblin', actionKey: key }] }) : ({
     ok: false,
     status: 409,
     text: async () => JSON.stringify({ error: { code: 'gateway_credential_method_ed25519' } }),
   });
   try {
     await assert.rejects(
-      handleSettingsAction('rotate-gateway:KeyGoblin', { 'rotate-controller:KeyGoblin': 'controller', 'rotate-secret:KeyGoblin': 'test-only' }),
+      handleSettingsAction(`rotate-gateway:${key}`, { [`rotate-controller:${key}`]: 'controller', [`rotate-secret:${key}`]: 'test-only' }),
       error => error.message === 'This gateway uses Ed25519 key pairing. Legacy HMAC shared-secret replacement is not available.',
     );
   } finally { globalThis.fetch = original; }
@@ -141,7 +143,7 @@ test('settings omit operation activity and refresh only controller configuration
     ...settingsContext([]),
     api: async path => {
       calls.push(path);
-      assert.ok(['/controller', '/pairings?limit=50', '/gateway-trust', '/gateways'].includes(path), `Unexpected settings request: ${path}`);
+      assert.ok(['/controller', '/pairings?limit=50&actions=1', '/gateway-trust?actions=1', '/gateways'].includes(path), `Unexpected settings request: ${path}`);
       return {};
     },
   };
@@ -150,7 +152,7 @@ test('settings omit operation activity and refresh only controller configuration
     assert.deepEqual(contribution.sections.map(section => section.id), expectedIds);
     assert.equal(contribution.sections.some(section => section.layout === 'activity'), false);
   }
-  assert.deepEqual(calls, Array(2).fill(['/controller', '/pairings?limit=50', '/gateway-trust', '/gateways']).flat());
+  assert.deepEqual(calls, Array(2).fill(['/controller', '/pairings?limit=50&actions=1', '/gateway-trust?actions=1', '/gateways']).flat());
 });
 
 test('controller listener and TLS fields, status, and actions remain available', async () => {
@@ -212,6 +214,7 @@ for (const operation of ['approve', 'reject']) {
     const original = globalThis.fetch;
     const calls = [];
     globalThis.fetch = async (url, options) => {
+      if (!options.method) return pending();
       const request = new Request(new URL(url, 'https://burrow.test'), options);
       assert.equal(request.method, 'POST');
       assert.equal(request.headers.get('content-type'), 'application/json');
@@ -220,16 +223,16 @@ for (const operation of ['approve', 'reject']) {
       return new Response('{}', { status: 200 });
     };
     try {
-      await handleSettingsAction(`${operation}-pairing:gateway /?#`, {});
-      assert.deepEqual(calls, [`https://burrow.test/api/mods/node-goblin/pairings/gateway%20%2F%3F%23/${operation}`]);
+      await handleSettingsAction(`${operation}-pairing:${key}`, {});
+      assert.deepEqual(calls, [`https://burrow.test/api/mods/node-goblin/pairings/gateway%20%2F%3F%23/${operation}?actionKey=${key}`]);
     } finally { globalThis.fetch = original; }
   });
 
   test(`${operation} pairing preserves server failures`, async () => {
     const original = globalThis.fetch;
-    globalThis.fetch = async () => new Response('pairing_expired', { status: 409 });
+    globalThis.fetch = async (_, options) => !options.method ? pending() : new Response('pairing_expired', { status: 409 });
     try {
-      await assert.rejects(handleSettingsAction(`${operation}-pairing:expired`, {}), /pairing_expired/);
+      await assert.rejects(handleSettingsAction(`${operation}-pairing:${key}`, {}), /pairing_expired/);
     } finally { globalThis.fetch = original; }
   });
 }
@@ -239,7 +242,7 @@ const windowsExecution = { id: 'Laptop.build', kind: 'remote', providerId: 'node
 const foreignExecution = { id: 'elsewhere', kind: 'remote', providerId: 'other-provider', targetId: 'Workstation', workspaceRoot: '/outside' };
 const assignmentGroups = async (agent, gateways, live = []) => (await createSettingsContribution({
   agents: [agent],
-  api: async path => path === '/gateway-trust' ? { gateways } : path === '/gateways' ? { gateways: live } : {},
+  api: async path => path === '/gateway-trust?actions=1' ? { gateways } : path === '/gateways' ? { gateways: live } : {},
 })).sections.find(section => section.id === 'assignments').items[0];
 const agentWithExecution = (targets, id = 'default') => ({ id: 'smatchet.main', executionTargets: targets, defaultExecutionTargetId: id });
 
@@ -307,4 +310,31 @@ test('an unresolved legacy assignment is not presented as local or inferred as a
   assert.equal(item.meta, 'Unresolved legacy assignment');
   assert.match(item.formGroups[1].actions[0].confirm, /Replace the unresolved assignment/);
   assert.equal(item.formGroups[1].fields[0].value, undefined);
+});
+
+test('mixed identities use bounded opaque keys; stale or ambiguous rows never send a mutation', async t => {
+  let gateways = ['healthy', 'Host.name', 'a.', 'a_', 'a-', 'E'.repeat(255), 'L'.repeat(300)].map((gatewayId, i) => ({ gatewayId, actionKey: String(i).repeat(64) }));
+  const result = await createSettingsContribution({ api: async () => ({ gateways, pairings: gateways }) });
+  for (const section of result.sections.filter(s => ['gateways', 'pairings'].includes(s.id))) {
+    assert.equal(section.items.length, gateways.length);
+    for (const item of section.items) {
+      assert.ok(item.id.length <= 128);
+      for (const field of [...(item.fields || []), ...item.actions]) assert.match(field.id, /^[a-z-]+:[a-f0-9]{64}$/);
+    }
+  }
+  const writes = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (!options.method) return Response.json({ gateways, pairings: gateways });
+    writes.push(url); return Response.json({});
+  });
+  const last = gateways.at(-1);
+  const action = `revoke-gateway:${last.actionKey}`;
+  gateways.reverse();
+  await handleSettingsAction(action, {});
+  assert.equal(writes[0], `/api/mods/node-goblin/gateway-trust/${last.gatewayId}?actionKey=${last.actionKey}`);
+  gateways.push({ ...last, actionKey: key });
+  await assert.rejects(handleSettingsAction(action, {}), /ambiguous/);
+  gateways.shift();
+  await assert.rejects(handleSettingsAction(action, {}), /changed/);
+  assert.equal(writes.length, 1);
 });
