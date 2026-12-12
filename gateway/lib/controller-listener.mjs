@@ -27,13 +27,15 @@ function safeGatewayMetadata(value) {
   return { name: optionalText(value.name), version: optionalText(value.version), protocolVersion: optionalText(value.protocolVersion) };
 }
 
-function operationOutcome(message) {
+function operationOutcome(message, method) {
   const outcome = message?.result?.outcome;
   if (message?.ok === false) return { terminalOutcome: optionalText(message?.error?.code, 128) || 'failed', durationMs: null };
+  if (method === 'process.exec' && (!outcome || typeof outcome !== 'object' || Array.isArray(outcome))) return { terminalOutcome: 'failed', durationMs: null };
   if (!outcome || typeof outcome !== 'object') return { terminalOutcome: message?.result?.cancelling ? 'cancelling' : 'completed', durationMs: null };
   let terminalOutcome = 'completed';
   if (outcome.timedOut === true) terminalOutcome = 'timed_out';
   else if (outcome.cancelled === true) terminalOutcome = 'cancelled';
+  else if (method === 'process.exec' && (message.ok !== true || outcome.type !== 'process.result' || outcome.exitCode !== 0 || outcome.signal != null)) terminalOutcome = 'failed';
   else if (typeof outcome.exitCode === 'number' && outcome.exitCode !== 0) terminalOutcome = 'failed';
   else if (outcome.ok === false) terminalOutcome = 'failed';
   return { terminalOutcome, durationMs: Number.isFinite(outcome.durationMs) ? outcome.durationMs : null };
@@ -452,7 +454,7 @@ export class GatewayControllerListener extends EventEmitter {
     if (isPrivateProcessMethod(pending?.method) || !pending?.operationId || pending.method === 'cancel'
       || (this.liveGateway(gatewayId)?.activeOperationRequests.has(pending.operationId) && this.liveGateway(gatewayId)?.activeOperationRequests.get(pending.operationId) !== pending.requestId)) return;
     const endedAt = new Date().toISOString();
-    const outcome = operationOutcome(message);
+    const outcome = operationOutcome(message, pending.method);
     this.putActivity({ ...(this.activity.find((entry) => entry.gatewayId === gatewayId && entry.operationId === pending.operationId) || {}), gatewayId, operationId: pending.operationId, kind: pending.method === 'filesystem.execute' ? 'filesystem' : 'process', state: 'terminal', replay: message?.result?.replay === true, reconnectRequired: false, terminalOutcome: outcome.terminalOutcome, startedAt: pending.startedAt, endedAt, durationMs: outcome.durationMs ?? Math.max(0, Date.parse(endedAt) - Date.parse(pending.startedAt)) });
   }
 

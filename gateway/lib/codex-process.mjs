@@ -240,14 +240,24 @@ export class CodexProcesses {
       try { child = this.spawnProcess(executable, args, {
         cwd: params.cwd, ...(env ? { env } : {}), stdio: ['pipe', 'pipe', 'pipe'], shell: false, detached: process.platform !== 'win32',
       }); } catch (error) { if (!agy) throw error; removeAntigravityCredential(profile); this.activeAntigravityProfiles.delete(params.profileKey); throw new AntigravityError('antigravity_cli_spawn_failed'); }
-      entry = { child, identity: process.platform === 'linux' ? linuxProcess(child.pid)?.start : null, runtime, owner: owner.connectionId, profile, profileKey: params.profileKey, data: '', done: false };
+      entry = { child, identity: process.platform === 'linux' ? linuxProcess(child.pid)?.start : null, runtime, owner: owner.connectionId, profile, profileKey: params.profileKey, data: '', unread: 0, paused: false, done: false };
       this.sessions.set(id, entry);
       const destroy = () => { if (this.sessions.get(id) === entry) this.destroy(id); };
       const stdoutDecoder = new StringDecoder('utf8');
       const append = data => {
         if (this.sessions.get(id) !== entry) return;
+        const size = Buffer.byteLength(data);
+        if (entry.unread + size > 8 * 1024 * 1024) return destroy();
         entry.data += data;
-        if (Buffer.byteLength(entry.data) > 8 * 1024 * 1024) destroy();
+        entry.unread += size;
+        // Leave headroom for an in-flight pipe chunk. Keep cancellation and
+        // stderr independent from stdout, and bound a stalled reader's lease.
+        if (!entry.paused && entry.unread >= 6 * 1024 * 1024 && child.stdout.pause) {
+          entry.paused = true;
+          child.stdout.pause();
+          entry.timer = setTimeout(destroy, 60_000);
+          entry.timer.unref?.();
+        }
       };
       child.stdout.on('data', chunk => append(stdoutDecoder.write(chunk)));
       // Assemble complete lines before redacting so chunk-split keys cannot leak.
@@ -309,6 +319,14 @@ export class CodexProcesses {
       let end = Math.min(entry.data.length, 32 * 1024);
       if (end < entry.data.length && /[\uD800-\uDBFF]/.test(entry.data[end - 1])) end--;
       const data = entry.data.slice(0, end); entry.data = entry.data.slice(data.length);
+      entry.unread -= Buffer.byteLength(data);
+      if (entry.paused && !entry.done) {
+        if (entry.unread <= 3 * 1024 * 1024) {
+          entry.paused = false;
+          clearTimeout(entry.timer);
+          entry.child.stdout.resume();
+        } else if (data) entry.timer.refresh();
+      }
       const stderr = runtime === 'gemini' ? entry.stderr || '' : '';
       entry.stderr = '';
       const done = entry.done && !entry.data;
@@ -329,7 +347,10 @@ export class CodexProcesses {
     const entry = this.sessions.get(id); if (!entry) return;
     this.sessions.delete(id); clearTimeout(entry.timer); entry.data = '';
     if (entry.profile) removeAntigravityCredential(entry.profile);
-    if (!entry.done) terminateTree(entry);
+    if (!entry.done) {
+      terminateTree(entry);
+      if (entry.paused) entry.child.stdout.destroy?.();
+    }
     entry.done = true;
   }
   closeAll() { for (const id of this.sessions.keys()) this.destroy(id); }

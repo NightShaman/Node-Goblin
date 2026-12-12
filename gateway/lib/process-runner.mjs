@@ -53,6 +53,9 @@ export function runProcess(request, { protectedEnv = null, emitEvent, signal, no
   const maxOutputBytes = Number.isInteger(request.maxOutputBytes) && request.maxOutputBytes > 0 ? request.maxOutputBytes : DEFAULT_MAX_OUTPUT_BYTES;
   const timeoutMs = Number.isInteger(request.timeoutMs) && request.timeoutMs > 0 ? request.timeoutMs : 30_000;
   const deadlineMs = Number.isInteger(request.deadlineMs) ? request.deadlineMs : null;
+  const remaining = deadlineMs === null ? null : deadlineMs - now();
+  if (timeoutMs > 2_147_483_647 || (request.timeoutMs != null && timeoutMs !== request.timeoutMs)) throw new Error('timeout_invalid');
+  if (request.deadlineMs != null && (!Number.isSafeInteger(deadlineMs) || remaining <= 0 || remaining > 2_147_483_647)) throw new Error('deadline_invalid');
   const exec = buildExec(request);
   const child = spawn(exec.file, exec.args, {
     cwd,
@@ -163,7 +166,7 @@ export function runProcess(request, { protectedEnv = null, emitEvent, signal, no
   timers.push(setTimeout(() => stop('timeoutMs'), timeoutMs));
 
   if (deadlineMs !== null) {
-    const delay = deadlineMs - now();
+    const delay = Math.min(remaining, deadlineMs - now());
     if (delay <= 0) {
       stop('deadlineMs');
     } else {
