@@ -59,6 +59,27 @@ export function boundOutputFrame(message) {
 }
 
 export function boundCompletedOutcome(outcome, { operationId, requestId }) {
+  // Use the same prefix in the response, terminal evidence and journal.
+  const field = { files_search: 'matches', files_find: 'paths', files_list: 'entries' }[outcome?.tool];
+  if (outcome?.ok && field && Array.isArray(outcome[field])) {
+    const fits = value => size({ type: 'response', requestId, ok: true, result: { operationId, replay: false, outcome: value } }) <= MAX_FRAME_BYTES
+      && size({ type: 'process.terminal', operationId, seq: Number.MAX_SAFE_INTEGER, evidence: value }) <= MAX_FRAME_BYTES;
+    if (!fits(outcome)) {
+      const rows = outcome[field];
+      const packed = { ...outcome, [field]: [], truncated: true, incomplete: true, transportTruncated: true,
+        warnings: [...(outcome.warnings || []), 'transport frame limit reached; some entries were not returned'] };
+      delete packed.resultFingerprint;
+      let low = 0, high = rows.length;
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        packed[field] = rows.slice(0, mid);
+        if (fits(packed)) low = mid;
+        else high = mid - 1;
+      }
+      packed[field] = rows.slice(0, low);
+      outcome = packed;
+    }
+  }
   // replay:false is one byte larger than replay:true. Also budget terminal
   // evidence, so journal, terminal and immediate response agree.
   const response = boundOutputFrame({ type: 'response', requestId, ok: true, result: { operationId, replay: false, outcome } });

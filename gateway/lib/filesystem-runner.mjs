@@ -1,4 +1,5 @@
-import { promises as fs } from 'node:fs';
+import { MAX_FRAME_BYTES } from './output-frame.mjs';
+import { createReadStream, promises as fs } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
@@ -123,13 +124,85 @@ async function walk(root, { maxDepth, maxEntries, signal }) {
 const traversalMeta = (listing, extra = {}) => {
   const depthTruncated = listing?.depthTruncated === true;
   const entryBudgetExhausted = listing?.entryBudgetExhausted === true;
-  const truncated = depthTruncated || entryBudgetExhausted || extra.resultLimitReached === true;
+  const truncated = extra.frameLimitReached || depthTruncated || entryBudgetExhausted || extra.resultLimitReached === true;
   const warnings = [...(listing?.warnings || [])];
+  if (extra.frameLimitReached) warnings.push('transport frame limit reached; some matches were not returned');
   if (depthTruncated) warnings.push('depth limit reached; some directories were not traversed');
   if (entryBudgetExhausted) warnings.push('entry budget reached; some entries were not returned');
   if (extra.resultLimitReached) warnings.push('result limit reached; some matches were not returned');
   return { truncated, depthTruncated, entryBudgetExhausted, incomplete: truncated || warnings.length > 0, warnings };
 };
+
+async function readRange(filePath, args, signal) {
+  const offsetBytes = Number(args.offsetBytes ?? 0);
+  const budget = Number(args.maxBytes ?? 512000);
+  const encoding = args.encoding || 'utf8';
+  if (!Number.isSafeInteger(offsetBytes) || offsetBytes < 0 || !Number.isSafeInteger(budget) || budget < 1) throw new Error('invalid_read_range');
+  const file = await fs.open(filePath, 'r');
+  try {
+    const stat = await file.stat();
+    if (stat.isDirectory()) throw new Error('EISDIR');
+    if (!stat.isFile()) throw new Error('not_regular_file');
+    const length = Math.min(budget, MAX_FRAME_BYTES, Math.max(0, stat.size - offsetBytes));
+    const data = Buffer.allocUnsafe(length);
+    let n = 0;
+    while (n < length) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await file.read(data, n, length - n, offsetBytes + n);
+      if (!bytesRead) throw new Error('file_changed_during_read');
+      n += bytesRead;
+    }
+    signal?.throwIfAborted();
+    let content;
+    if (/^utf-?8$/i.test(encoding)) {
+      if ((data[0] & 0xc0) === 0x80) throw new Error('utf8_offset_inside_scalar');
+      // Stream mode withholds a split final scalar. At EOF a partial scalar is malformed.
+      try {
+        content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data, { stream: offsetBytes + n < stat.size });
+      } catch { throw new Error('invalid_utf8'); }
+      if (n && !content) throw new Error('utf8_budget_too_small');
+      n = Buffer.byteLength(content);
+    } else content = data.toString(encoding);
+    const truncated = offsetBytes + n < stat.size;
+    return { encoding, bytes: stat.size, modifiedAt: stat.mtime.toISOString(), offsetBytes, returnedBytes: n,
+      contentHash: contentVersion(data.subarray(0, n)), truncated, nextOffsetBytes: truncated ? offsetBytes + n : null, content };
+  } finally { await file.close(); }
+}
+
+const PREVIEW = 1000;
+function preview(text, hit, width) {
+  let start = Math.max(0, Math.min(text.length - PREVIEW, hit + Math.floor((width - PREVIEW) / 2)));
+  if (start && /[\uDC00-\uDFFF]/.test(text[start])) start++;
+  let end = Math.min(text.length, start + PREVIEW);
+  if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+  return text.slice(start, end);
+}
+
+// One hit per logical line. Retain only overlap and preview context, even for
+// newline-free files. Hold a trailing CR until the following chunk or EOF.
+async function* searchLines(filePath, query, signal) {
+  let tail = '', line = 1, emitted = false;
+  const stream = createReadStream(filePath, { encoding: 'utf8', signal });
+  for await (const chunk of stream) {
+    signal?.throwIfAborted();
+    const parts = chunk.split('\n');
+    for (const [i, part] of parts.entries()) {
+      const complete = i < parts.length - 1;
+      if (!emitted) {
+        tail += part;
+        const text = tail.endsWith('\r') ? tail.slice(0, -1) : tail;
+        const hit = text.indexOf(query);
+        if (hit >= 0 && (complete || text.length - hit >= query.length + PREVIEW)) {
+          yield { line, text: preview(text, hit, query.length) };
+          emitted = true;
+        } else if (hit < 0) tail = tail.slice(-(query.length + PREVIEW));
+      }
+      if (complete) { line++; emitted = false; tail = ''; }
+    }
+  }
+  const hit = tail.indexOf(query);
+  if (!emitted && hit >= 0) yield { line, text: preview(tail, hit, query.length) };
+}
 
 export async function runFilesystem(params = {}, { signal, now = () => Date.now() } = {}) {
   const started = now();
@@ -140,10 +213,9 @@ export async function runFilesystem(params = {}, { signal, now = () => Date.now(
     if (!SUPPORTED.has(tool)) throw Object.assign(new Error('native_filesystem_tool_unsupported'), { code: 'native_filesystem_tool_unsupported' });
     signal?.throwIfAborted();
     if (tool === 'files_read') {
-      const filePath = path.resolve(String(a.filePath)); const stat = await fs.stat(filePath);
-      const offsetBytes = Math.max(0, Number(a.offsetBytes) || 0); const maxBytes = Math.max(0, Number(a.maxBytes ?? 512000));
-      const buffer = (await fs.readFile(filePath)).subarray(offsetBytes, offsetBytes + maxBytes); const content = buffer.toString(a.encoding || 'utf8');
-      result = { tool, ok: true, filePath, workspaceRoot: a.workspaceRoot || null, encoding: a.encoding || 'utf8', bytes: stat.size, modifiedAt: stat.mtime.toISOString(), offsetBytes, returnedBytes: buffer.length, contentHash: crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 16), truncated: offsetBytes + buffer.length < stat.size, nextOffsetBytes: offsetBytes + buffer.length < stat.size ? offsetBytes + buffer.length : null, content, error: null, warnings: [], artifacts: null };
+      const filePath = path.resolve(String(a.filePath));
+      result = { tool, ok: true, filePath, workspaceRoot: a.workspaceRoot || null,
+        ...await readRange(filePath, a, signal), error: null, warnings: [], artifacts: null };
     } else if (tool === 'files_inspect') {
       const target = path.resolve(String(a.path)); try { const stat = await fs.lstat(target); result = { tool, ok: true, path: target, exists: true, type: stat.isDirectory() ? 'directory' : stat.isFile() ? 'file' : stat.isSymbolicLink() ? 'symlink' : 'other', size: stat.size, modifiedAt: stat.mtime.toISOString(), symlinkTarget: stat.isSymbolicLink() ? await fs.readlink(target) : null, error: null, artifacts: null }; } catch (error) { if (error.code !== 'ENOENT') throw error; result = { tool, ok: true, path: target, exists: false, type: null, size: null, modifiedAt: null, symlinkTarget: null, error: null, artifacts: null }; }
     } else if (tool === 'files_list' || tool === 'files_find' || tool === 'files_search') {
@@ -157,16 +229,24 @@ export async function runFilesystem(params = {}, { signal, now = () => Date.now(
       } else {
         const query = String(a.query || ''); if (!query) throw new Error('query_required');
         const matches = []; const limit = bound(a.maxMatches, 200); let resultLimitReached = false;
+        let frameLimitReached = false, collected = 0;
         for (const entry of listing.entries) {
           signal?.throwIfAborted(); if (entry.type !== 'file') continue;
-          let text; try { text = await fs.readFile(path.join(root, entry.path), 'utf8'); } catch (error) { listing.warnings.push(`unreadable_file:${entry.path}:${error.code || 'error'}`); continue; }
-          for (const [i, line] of text.split(/\r?\n/).entries()) if (line.includes(query)) {
-            if (matches.length >= limit) { resultLimitReached = true; break; }
-            matches.push({ filePath: entry.path, line: i + 1, text: line.slice(0, 1000) });
+          try {
+            for await (const hit of searchLines(path.join(root, entry.path), query, signal)) {
+              if (matches.length >= limit) { resultLimitReached = true; break; }
+              const row = { filePath: entry.path, ...hit };
+              collected += Buffer.byteLength(JSON.stringify(row)) + 1;
+              if (collected > MAX_FRAME_BYTES) { frameLimitReached = true; break; }
+              matches.push(row);
+            }
+          } catch (error) {
+            signal?.throwIfAborted();
+            listing.warnings.push(`unreadable_file:${entry.path}:${error.code || 'error'}`);
           }
-          if (resultLimitReached) break;
+          if (resultLimitReached || frameLimitReached) break;
         }
-        result = { tool, ok: true, dirPath: root, query, matches, ...traversalMeta(listing, { resultLimitReached }), error: null, artifacts: null };
+        result = { tool, ok: true, dirPath: root, query, matches, ...traversalMeta(listing, { resultLimitReached, frameLimitReached }), error: null, artifacts: null };
       }
     } else if (tool === 'files_write') {
       const filePath = path.resolve(String(a.filePath));
@@ -184,5 +264,5 @@ export async function runFilesystem(params = {}, { signal, now = () => Date.now(
     else if (tool === 'files_inspect') result = { ...base, path: typeof a.path === 'string' ? a.path : null };
     else result = { ...base, dirPath: typeof a.dirPath === 'string' ? a.dirPath : null };
   }
-  result.durationMs = now() - started; result.resultFingerprint = fingerprint(result); result.execution = { kind: 'gateway', protocolMethod: 'filesystem.execute' }; return result;
+  result.resultFingerprint = fingerprint(result); result.durationMs = now() - started; result.execution = { kind: 'gateway', protocolMethod: 'filesystem.execute' }; return result;
 }
