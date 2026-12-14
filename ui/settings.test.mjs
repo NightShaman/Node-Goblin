@@ -165,24 +165,28 @@ test('controller listener and TLS fields, status, and actions remain available',
     } : {},
   });
   const controller = contribution.sections.find(section => section.id === 'controller');
-  assert.equal(controller.layout, 'form');
-  assert.deepEqual(controller.fields.map(({ id, control, value }) => ({ id, control, value })), [
+  assert.equal(controller.layout, 'form-inventory');
+  const [listener, tls] = controller.items[0].formGroups;
+  assert.deepEqual(listener.actions.map(action => action.id), ['save-controller']);
+  assert.deepEqual(tls.actions.map(action => action.id), ['save-tls', 'clear-tls']);
+  assert.ok([...listener.actions, ...tls.actions].every(action => action.confirm && !action.fieldEffect));
+  assert.deepEqual(listener.fields.map(({ id, control, value }) => ({ id, control, value })), [
     { id: 'enabled', control: 'boolean', value: 'true' },
     { id: 'bind-host', control: 'text', value: '0.0.0.0' },
     { id: 'bind-port', control: 'number', value: '8443' },
+  ]);
+  assert.deepEqual(tls.fields.map(({ id, control, value }) => ({ id, control, value })), [
     { id: 'tls-key', control: 'password', value: undefined },
     { id: 'tls-cert', control: 'password', value: undefined },
     { id: 'tls-ca', control: 'password', value: undefined },
   ]);
-  assert.match(controller.fields[3].description, /^Configured;/);
-  assert.match(controller.fields[4].description, /^Configured;/);
-  assert.match(controller.fields[5].description, /^Not configured;/);
+  assert.match(tls.fields[0].description, /^Configured;/);
+  assert.match(tls.fields[1].description, /^Configured;/);
+  assert.match(tls.fields[2].description, /^Not configured;/);
   assert.match(controller.description, /running at 0\.0\.0\.0:8443 · restart pending/);
-  assert.deepEqual(controller.actions.map(action => action.id), ['save-controller', 'save-tls', 'clear-tls']);
-  assert.ok(controller.actions.every(action => action.confirm));
 
   const defaults = (await createSettingsContribution(settingsContext([]))).sections.find(section => section.id === 'controller');
-  assert.deepEqual(defaults.fields.slice(0, 3).map(field => field.value), ['false', '127.0.0.1', '7443']);
+  assert.deepEqual(defaults.items[0].formGroups[0].fields.map(field => field.value), ['false', '127.0.0.1', '7443']);
 });
 
 test('controller and TLS save/clear actions preserve their request contracts and validation', async () => {

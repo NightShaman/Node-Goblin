@@ -93,21 +93,34 @@ export async function createSettingsContribution(context) {
   const controller = controllerResult?.controller || {};
   const tls = controller.tls || {};
   const controllerSection = {
-    ...settingsContribution.sections.find((section) => section.id === 'controller'),
-    fields: [
-      { id: 'enabled', label: 'Enabled', control: 'boolean', value: controller.enabled === true ? 'true' : 'false' },
-      { id: 'bind-host', label: 'Bind host', control: 'text', value: String(controller.host || '127.0.0.1') },
-      { id: 'bind-port', label: 'Bind port', control: 'number', value: String(controller.port || 7443) },
-      { id: 'tls-key', label: 'TLS private key', control: 'password', description: `${tls.keyConfigured ? 'Configured' : 'Not configured'}; secret is never returned.` },
-      { id: 'tls-cert', label: 'TLS certificate', control: 'password', description: `${tls.certConfigured ? 'Configured' : 'Not configured'}; secret is never returned.` },
-      { id: 'tls-ca', label: 'TLS CA certificate (optional)', control: 'password', description: `${tls.caConfigured ? 'Configured' : 'Not configured'}; secret is never returned.` },
-    ],
+    id: 'controller', label: 'Controller & TLS', layout: 'form-inventory',
     description: `The active listener is ${controller.running ? 'running' : 'not running'} at ${controller.host || '—'}:${controller.port || '—'}${controller.error ? ` · ${controller.error}` : ''}. Changes require a Burrow restart when the listener reports it.`,
-    actions: [
-      { id: 'save-controller', label: 'Save controller', tone: 'primary', confirm: 'Save the Host Gateway controller configuration?' },
-      { id: 'save-tls', label: 'Save TLS', tone: 'primary', confirm: 'Replace TLS credentials? Certificate pins change; key-paired hosts may need verified unpair/re-pair. Credentials will not be shown again.' },
-      { id: 'clear-tls', label: 'Clear TLS', tone: 'danger', confirm: 'Clear TLS credentials? Restart regenerates the certificate; key-paired hosts may need verified unpair/re-pair. The controller cannot diagnose remote pin mismatches.' },
-    ],
+    // Each successful action accepts only its own fields, including password clearing.
+    items: [{ id: 'controller', label: 'Controller & TLS', formGroups: [
+      {
+        id: 'listener', label: 'Listener',
+        fields: [
+          { id: 'enabled', label: 'Enabled', control: 'boolean', value: controller.enabled === true ? 'true' : 'false' },
+          { id: 'bind-host', label: 'Bind host', control: 'text', value: String(controller.host || '127.0.0.1') },
+          { id: 'bind-port', label: 'Bind port', control: 'number', value: String(controller.port || 7443) },
+        ],
+        actions: [
+          { id: 'save-controller', label: 'Save controller', tone: 'primary', confirm: 'Save the Host Gateway controller configuration?' },
+        ],
+      },
+      {
+        id: 'tls', label: 'TLS credentials',
+        fields: [
+          { id: 'tls-key', label: 'TLS private key', control: 'password', description: `${tls.keyConfigured ? 'Configured' : 'Not configured'}; secret is never returned.` },
+          { id: 'tls-cert', label: 'TLS certificate', control: 'password', description: `${tls.certConfigured ? 'Configured' : 'Not configured'}; secret is never returned.` },
+          { id: 'tls-ca', label: 'TLS CA certificate (optional)', control: 'password', description: `${tls.caConfigured ? 'Configured' : 'Not configured'}; secret is never returned.` },
+        ],
+        actions: [
+          { id: 'save-tls', label: 'Save TLS', tone: 'primary', confirm: 'Replace TLS credentials? Certificate pins change; key-paired hosts may need verified unpair/re-pair. Credentials will not be shown again.' },
+          { id: 'clear-tls', label: 'Clear TLS', tone: 'danger', confirm: 'Clear TLS credentials? Restart regenerates the certificate; key-paired hosts may need verified unpair/re-pair. The controller cannot diagnose remote pin mismatches.' },
+        ],
+      },
+    ] }],
   };
   const gatewayItems = trusted.map((item, index) => {
     const key = item.actionKey;
