@@ -171,11 +171,16 @@ function terminateTree(entry, signal = 'SIGTERM') {
 // Memory-only, connection-owned interactive IPC. No journal, output events,
 // telemetry or raw diagnostics. Gemini returns bounded redacted diagnostic text
 // only through this private authenticated RPC, never public evidence.
+const READ_LEASE_MS = 60_000;
+const MAX_FINAL_ACKS = 256;
+
 export class CodexProcesses {
+  // Payload-free receipts let a consumer retry a lost final ACK response.
+  finalAcks = new Map();
   constructor({ executable = () => codexExecutable(), claudeExecutable: resolveClaude = () => claudeExecutable(), geminiExecutable: resolveGemini = () => geminiExecutable(), stateDir, spawnProcess = spawn } = {}) {
     this.executable = executable; this.claudeExecutable = resolveClaude; this.geminiExecutable = resolveGemini; this.spawnProcess = spawnProcess; this.stateDir = stateDir; this.sessions = new Map(); this.activeAntigravityProfiles = new Set();
   }
-  async handle(method, params, owner) {
+  async handle(method, params, owner, readProtocol) {
     if (!owner?.connectionId) throw new Error('codex_authenticated_transport_required');
     if (!isPrivateProcessMethod(method)) throw new Error('codex_method_invalid');
     const [runtime, action] = method.split('.');
@@ -183,7 +188,25 @@ export class CodexProcesses {
     const id = params.operationId;
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error('codex_operation_invalid');
     let entry = this.sessions.get(id);
-    if (entry && (entry.owner !== owner.connectionId || entry.runtime !== runtime)) throw new Error('codex_owner_invalid');
+    const recoverable = readProtocol === 1 && owner.nativePairingId && owner.gatewayId && owner.nativeTransport;
+    const matchingRead = session => session?.proof && action === 'read' && session.runtime === runtime
+      && session.gatewayId === owner.gatewayId && session.pairing === owner.nativePairingId
+      && session.proof === params.readProof && session.transport === owner.nativeTransport;
+    if (action === 'read' && params.ack === true) {
+      const receipt = this.finalAcks.get(params.readProof);
+      if (matchingRead(receipt) && receipt.result.operationId === id && receipt.result.sequence === params.sequence
+          && Date.now() < receipt.expires) return receipt.result;
+    }
+    if (entry) {
+      const originalConnection = !entry.detached && entry.owner === owner.connectionId;
+      const allowed = entry.proof && action === 'read'
+        ? matchingRead(entry) && (originalConnection || entry.detached)
+        : originalConnection && entry.runtime === runtime;
+      if (!allowed) throw new Error('codex_owner_invalid');
+    }
+    if (entry?.expires && Date.now() >= entry.expires) { this.destroy(id); entry = null; }
+    if (action === 'read' && !entry?.proof && ('readProof' in params || 'sequence' in params || 'ack' in params))
+      throw new Error('codex_read_invalid');
     if (action === 'open') {
       if (entry || this.sessions.size >= 8) throw new Error('codex_session_limit_or_conflict');
       const agy = runtime === 'antigravity';
@@ -241,6 +264,8 @@ export class CodexProcesses {
         cwd: params.cwd, ...(env ? { env } : {}), stdio: ['pipe', 'pipe', 'pipe'], shell: false, detached: process.platform !== 'win32',
       }); } catch (error) { if (!agy) throw error; removeAntigravityCredential(profile); this.activeAntigravityProfiles.delete(params.profileKey); throw new AntigravityError('antigravity_cli_spawn_failed'); }
       entry = { child, identity: process.platform === 'linux' ? linuxProcess(child.pid)?.start : null, runtime, owner: owner.connectionId, profile, profileKey: params.profileKey, data: '', unread: 0, paused: false, done: false };
+      if (recoverable) Object.assign(entry, { proof: `${owner.nativePairingId}.${randomUUID()}`,
+        pairing: owner.nativePairingId, transport: owner.nativeTransport, gatewayId: owner.gatewayId, sequence: 1 });
       this.sessions.set(id, entry);
       const destroy = () => { if (this.sessions.get(id) === entry) this.destroy(id); };
       const stdoutDecoder = new StringDecoder('utf8');
@@ -255,8 +280,7 @@ export class CodexProcesses {
         if (!entry.paused && entry.unread >= 6 * 1024 * 1024 && child.stdout.pause) {
           entry.paused = true;
           child.stdout.pause();
-          entry.timer = setTimeout(destroy, 60_000);
-          entry.timer.unref?.();
+          this.arm(id, entry);
         }
       };
       child.stdout.on('data', chunk => append(stdoutDecoder.write(chunk)));
@@ -268,7 +292,8 @@ export class CodexProcesses {
         .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 2000);
       const retainLine = () => {
         if (!droppingDiagnostic && !/[{}]|^\s*[\[]|tool[_ -]?(use|result|payload)|parameters\s*[:=]/i.test(diagnosticLine)) {
-          entry.stderr = ((entry.stderr || '') + sanitize(diagnosticLine) + '\n').slice(-8000);
+          const available = 8000 - (entry.pending?.stderr?.length || 0);
+          if (available > 0) entry.stderr = ((entry.stderr || '') + sanitize(diagnosticLine) + '\n').slice(-available);
         }
         diagnosticLine = ''; droppingDiagnostic = false;
       };
@@ -282,10 +307,12 @@ export class CodexProcesses {
           if (part.endsWith('\n')) retainLine();
         }
       });
-      for (const stream of [child.stdin, child.stdout, child.stderr]) stream.on('error', destroy);
+      for (const stream of [child.stdin, child.stdout, child.stderr]) stream.on('error', () => {
+        if (!entry.detached) destroy();
+      });
       child.on('error', error => {
         if (runtime === 'gemini') entry.processError = sanitize(error?.message);
-        else destroy();
+        else if (!entry.detached) destroy();
       });
       child.on('close', (code, signal) => {
         append(stdoutDecoder.end());
@@ -293,10 +320,9 @@ export class CodexProcesses {
         if (agy) { removeAntigravityCredential(profile); this.activeAntigravityProfiles.delete(entry.profileKey); }
         if (this.sessions.get(id) !== entry) return;
         entry.done = true; entry.exitCode = code; entry.signal = signal;
-        clearTimeout(entry.timer);
-        entry.timer = setTimeout(destroy, 60_000); entry.timer.unref?.();
+        this.arm(id, entry);
       });
-      return { operationId: id };
+      return { operationId: id, ...(entry.proof ? { readProtocol: 1, readProof: entry.proof } : {}) };
     }
     if (!entry) {
       if (action === 'close') return { operationId: id, closed: true };
@@ -306,7 +332,7 @@ export class CodexProcesses {
       if (entry.done || typeof params.data !== 'string' || Buffer.byteLength(params.data) > 128 * 1024) throw new Error('codex_write_invalid');
       await new Promise((resolve, reject) => entry.child.stdin.write(params.data, error => {
         if (error) {
-          if (entry.runtime === 'antigravity' && this.sessions.get(id) === entry) this.destroy(id);
+          if (!entry.detached && entry.runtime === 'antigravity' && this.sessions.get(id) === entry) this.destroy(id);
           reject(new Error('codex_write_failed'));
         } else {
           resolve();
@@ -315,43 +341,111 @@ export class CodexProcesses {
       return { operationId: id, written: true };
     }
     if (action === 'read') {
+      if (entry.proof) {
+        if (!Number.isSafeInteger(params.sequence) || params.sequence < 1 || ('ack' in params && params.ack !== true))
+          throw new Error('codex_read_invalid');
+        if (params.ack && params.sequence === entry.sequence - 1) return entry.lastAck;
+        if (params.sequence !== entry.sequence) throw new Error('codex_read_sequence');
+        if (params.ack) {
+          if (!entry.pending) throw new Error('codex_read_missing');
+          const { data, done } = entry.pending;
+          entry.pending = null;
+          const result = Object.freeze({ operationId: id, sequence: entry.sequence++, acknowledged: true, done });
+          entry.lastAck = result;
+          if (done) {
+            this.sessions.delete(id);
+            clearTimeout(entry.timer);
+            this.rememberFinalAck(entry, result);
+          }
+          this.release(entry, data);
+          return result;
+        }
+        if (entry.pending) return entry.pending;
+        this.arm(id, entry);
+      }
       // Character bound is below frame byte bound even for four-byte UTF-8.
       let end = Math.min(entry.data.length, 32 * 1024);
       if (end < entry.data.length && /[\uD800-\uDBFF]/.test(entry.data[end - 1])) end--;
       const data = entry.data.slice(0, end); entry.data = entry.data.slice(data.length);
-      entry.unread -= Buffer.byteLength(data);
-      if (entry.paused && !entry.done) {
-        if (entry.unread <= 3 * 1024 * 1024) {
-          entry.paused = false;
-          clearTimeout(entry.timer);
-          entry.child.stdout.resume();
-        } else if (data) entry.timer.refresh();
-      }
       const stderr = runtime === 'gemini' ? entry.stderr || '' : '';
       entry.stderr = '';
       const done = entry.done && !entry.data;
+      const result = { operationId: id, data, done, ...(runtime === 'gemini' ? { stderr, ...(entry.processError ? { processError: entry.processError } : {}) } : {}), ...(done ? { exitCode: entry.exitCode, signal: entry.signal } : {}) };
+      if (entry.proof) {
+        if (entry.processError) entry.processError = null;
+        entry.pending = Object.freeze({ ...result, sequence: entry.sequence });
+        return entry.pending;
+      }
+      this.release(entry, data);
       if (done) { clearTimeout(entry.timer); this.sessions.delete(id); }
-      return { operationId: id, data, done, ...(runtime === 'gemini' ? { stderr, ...(entry.processError ? { processError: entry.processError } : {}) } : {}), ...(done ? { exitCode: entry.exitCode, signal: entry.signal } : {}) };
+      return result;
     }
     if (action === 'close') {
       if (params.signal != null && !['SIGTERM', 'SIGKILL'].includes(params.signal)) throw new Error('codex_signal_invalid');
+      if (entry.done) return { operationId: id, closed: !entry.proof };
       if (params.signal) {
         if (entry.profile) removeAntigravityCredential(entry.profile);
         terminateTree(entry, params.signal);
       } else entry.child.stdin.end();
-      return { operationId: id, closed: entry.done };
+      return { operationId: id, closed: entry.done && !entry.proof };
     }
     throw new Error('codex_method_invalid');
   }
+  arm(id, entry) {
+    // Pressure, an unaccepted read, exit and detachment share the earliest lease.
+    if (entry.timer) return;
+    entry.expires = Date.now() + READ_LEASE_MS;
+    entry.timer = setTimeout(() => { if (this.sessions.get(id) === entry) this.destroy(id); }, READ_LEASE_MS);
+    entry.timer.unref?.();
+  }
+  release(entry, data) {
+    entry.unread -= Buffer.byteLength(data);
+    if (entry.done) return;
+    if (entry.paused && entry.unread > 3 * 1024 * 1024) return;
+    if (!entry.detached) {
+      clearTimeout(entry.timer);
+      entry.timer = entry.expires = null;
+    }
+    if (entry.paused) {
+      entry.paused = false;
+      entry.child.stdout.resume();
+    }
+  }
+  disconnect(connectionId) {
+    for (const [id, entry] of this.sessions) {
+      if (entry.owner !== connectionId || entry.detached) continue;
+      if (!entry.proof) { this.destroy(id); continue; }
+      entry.detached = true;
+      this.arm(id, entry);
+      if (!entry.done) {
+        if (entry.profile) removeAntigravityCredential(entry.profile);
+        terminateTree(entry);
+      }
+    }
+  }
+  rememberFinalAck({ proof, pairing, gatewayId, transport, runtime, expires }, result) {
+    // Never capture the entry, its child or any output in the receipt timer.
+    if (this.finalAcks.size >= MAX_FINAL_ACKS) this.forget(this.finalAcks.keys().next().value);
+    const timer = setTimeout(() => this.forget(proof), Math.max(0, expires - Date.now()));
+    timer.unref?.();
+    this.finalAcks.set(proof, { proof, pairing, gatewayId, transport, runtime, result, expires, timer });
+  }
+  forget(proof) {
+    clearTimeout(this.finalAcks.get(proof)?.timer);
+    this.finalAcks.delete(proof);
+  }
   destroy(id) {
     const entry = this.sessions.get(id); if (!entry) return;
-    this.sessions.delete(id); clearTimeout(entry.timer); entry.data = '';
-    if (entry.profile) removeAntigravityCredential(entry.profile);
+    this.sessions.delete(id); clearTimeout(entry.timer); entry.data = ''; entry.pending = null; entry.stderr = '';
+    if (!entry.done && entry.profile) removeAntigravityCredential(entry.profile);
     if (!entry.done) {
       terminateTree(entry);
       if (entry.paused) entry.child.stdout.destroy?.();
     }
     entry.done = true;
   }
-  closeAll() { for (const id of this.sessions.keys()) this.destroy(id); }
+  closeAll() {
+    for (const id of this.sessions.keys()) this.destroy(id);
+    for (const proof of this.finalAcks.keys()) this.forget(proof);
+  }
 }

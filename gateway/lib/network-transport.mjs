@@ -96,6 +96,7 @@ export class OutboundGatewayTransport extends EventEmitter {
     const hadTrust = fs.existsSync(enrollmentPath(stateDir));
     this.trust = enrollmentToken ? enrollController({ stateDir, token: enrollmentToken }) : (hadTrust ? readControllerTrust(stateDir) : null);
     this.enrollmentTokenUsed = Boolean(enrollmentToken && !hadTrust && this.trust);
+    this.nativeTransport = Symbol('native-transport');
     this.nodeIdentity = loadNodeIdentity(stateDir); this.stateDir = stateDir; this.pendingControllerPublicKey = null; this.pendingControllerTlsFingerprint = null;
     this.hasExplicitCa = Boolean(ca);
     // Only an entirely unpaired node without an explicit CA gets a temporary
@@ -175,8 +176,8 @@ export class OutboundGatewayTransport extends EventEmitter {
       this.daemon.output = CLOSED_OUTPUT;
       const wasAuthenticated = this.authenticated;
       this.authenticated = false;
+      if (wasAuthenticated) this.daemon.codex?.disconnect(this.connectionId);
       this.connectionId = null;
-      this.daemon.codex?.closeAll();
       if (wasAuthenticated) this.daemon.desktop?.stop();
       this.daemon.secureTransportContext = null;
       this.emit('disconnected');
@@ -246,6 +247,7 @@ export class OutboundGatewayTransport extends EventEmitter {
           controllerId: this.trust?.controllerId ?? 'controller',
           ...(this.trust ? { proof: authenticationProof(this.trust.secret, this.gatewayId, message.nonce) } : { ...(bound ? { channelBinding: 'tls-cert-sha256' } : {}), nodePublicKey: this.nodeIdentity.publicKey, pairingSignature: signPairing(this.nodeIdentity, message.nonce, this.gatewayId, message.controllerPublicKey, tlsFingerprint), pairingCode: pairingCode({ nonce: message.nonce, gatewayId: this.gatewayId, gatewayPublicKey: this.nodeIdentity.publicKey, controllerPublicKey: message.controllerPublicKey, tlsFingerprint }) }),
           gateway: {
+            ...(this.daemon.processOutput ? { processOutput: 1 } : {}),
             name: this.daemon.identity.name,
             version: this.daemon.identity.version,
             protocolVersion: this.daemon.identity.protocolVersion,
@@ -281,7 +283,11 @@ export class OutboundGatewayTransport extends EventEmitter {
         this.authenticated = true;
         this.connectionId = typeof message.connectionId === 'string' ? message.connectionId : null;
         this.daemon.secureTransportContext = this.connectionId
-          ? { gatewayId: this.gatewayId, connectionId: this.connectionId } : null;
+          ? { gatewayId: this.gatewayId, connectionId: this.connectionId,
+            outputOwner: crypto.createHash('sha256').update(this.trust?.secret || this.nodeIdentity.controllerPublicKey || '').digest('hex'),
+            nativeTransport: this.nativeTransport,
+            nativePairingId: typeof message.nativePairingId === 'string' && /^[a-f0-9-]{36}$/.test(message.nativePairingId)
+              ? message.nativePairingId : null } : null;
         this.daemon.output = this.applicationOutput;
         this.attempt = 0;
         this.emit('authenticated');
@@ -307,6 +313,7 @@ export class OutboundGatewayTransport extends EventEmitter {
 
   async stop({ flushTelemetry = true } = {}) {
     this.stopped = true;
+    this.daemon.codex?.closeAll();
     this.daemon.desktop?.stop();
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;

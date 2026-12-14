@@ -177,7 +177,7 @@ test('controller service starts only from encrypted secrets, never exposes them,
     settings: value.settings, secrets: value.secrets,
     listenerFactory: (entry) => {
       options = entry;
-      return Object.assign(new EventEmitter(), { listen() { this.emit('listening'); }, close() { closed = true; }, listLiveGateways: () => [], dispatchProcessExec: async () => ({ response: { result: { diagnostic: 'shared-secret' } } }) });
+      return Object.assign(new EventEmitter(), { listen() { this.emit('listening'); }, close() { closed = true; }, listLiveGateways: () => [], dispatchWithRecovery: async (_gatewayId, method) => { assert.equal(method, 'process.exec'); return { response: { result: { diagnostic: 'shared-secret' } } }; } });
     },
   });
   assert.deepEqual(service.state(), { enabled: true, host: '127.0.0.1', port: 7443, running: true, tls: { configured: true, ready: true, keyConfigured: true, certConfigured: true, caConfigured: false, source: 'configured', createdAt: null, expiresAt: null, rotateAfter: null, host: null } }); assert.equal(options.gateways[0].secret, 'shared-secret'); assert.equal(JSON.stringify(service.state()).includes('secret'), false);
@@ -282,9 +282,11 @@ test('pairing approval persists trust before auth.ok commit and survives control
   const service = await createControllerService({ settings: value.settings, secrets: value.secrets, listenerFactory: () => listener });
   const approved = await service.approvePairing('fresh-node');
   assert.equal(approved.status, 'approved');
-  assert.deepEqual(order.find((entry) => entry[0] === 'commit'), ['commit', 'PUBLIC', [{ gatewayId: 'fresh-node', controllerId: 'controller', channelBinding: true }]]);
+  const outputEpoch = value.values.get('controllerGateways')[0].outputEpoch;
+  assert.match(outputEpoch, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(order.find((entry) => entry[0] === 'commit'), ['commit', 'PUBLIC', [{ gatewayId: 'fresh-node', controllerId: 'controller', channelBinding: true, outputEpoch }]]);
   const recreated = await createControllerService({ settings: value.settings, secrets: value.secrets, listenerFactory: (options) => ({ ...listener, options }) });
-  assert.deepEqual((await value.settings.get('controllerGateways'))[0], { gatewayId: 'fresh-node', controllerId: 'controller', channelBinding: true });
+  assert.deepEqual((await value.settings.get('controllerGateways'))[0], { gatewayId: 'fresh-node', controllerId: 'controller', channelBinding: true, outputEpoch });
   assert.equal(await value.secrets.get('controller.gateway.publicKey.fresh-node'), 'PUBLIC');
   service.close(); recreated.close();
 });
@@ -424,7 +426,7 @@ test('filesystem cancellation after dispatch targets the owning operation', asyn
   await new Promise(resolve => setImmediate(resolve));
   abort.abort();
   assert.deepEqual(calls, ['fs-cancel', ['host-1', 'fs-cancel']]);
-  complete({ response: { ok: true, result: { operationId: 'fs-cancel', outcome: { ok: false } } } });
+  complete({ response: { ok: true, result: { operationId: 'fs-cancel', outcome: { tool: 'files_write', ok: false } } } });
   await pending;
 });
 
@@ -548,7 +550,7 @@ test('newly saved controller shared secrets redact dynamic dispatch responses wi
   value.secretValues.set('controller.tls.key', 'key'); value.secretValues.set('controller.tls.cert', 'cert');
   const service = await createControllerService({ ...value, listenerFactory: () => Object.assign(new EventEmitter(), {
     listen() { this.emit('listening'); }, close() {}, revokeGateway() {},
-    dispatchProcessExec: async () => ({ response: { result: { stdout: 'new-secret old-secret' } } }),
+    dispatchWithRecovery: async () => ({ response: { result: { stdout: 'new-secret old-secret' } } }),
   }) });
   await service.setGatewayTrust({ gatewayId: 'node', controllerId: 'controller' }, 'old-secret');
   await service.setGatewayTrust({ gatewayId: 'node', controllerId: 'controller' }, 'new-secret');
@@ -987,4 +989,30 @@ test('older hosts explicitly report missing lifecycle without claiming registrat
   const messages = [];
   await readyHarness({ controllerService: {}, logger: { warn: message => messages.push(message) } });
   assert.match(messages.join(' '), /onDeleted unavailable; lifecycle not registered/);
+});
+
+for (const kind of ['process', 'filesystem']) test(`restored ${kind} correlation matches actual gateway journal digest without dispatch`, async () => {
+  const { GatewayDaemon } = await import('../gateway/lib/daemon.mjs');
+  const { OperationJournal } = await import('../gateway/lib/journal.mjs');
+  let rows = [], executions = 0;
+  const settings = { get: async () => structuredClone(rows), set: async (_, value) => { rows = structuredClone(value); } };
+  const original = { operationId: 'test', modId: 'fixture', targetId: 'fixture', kind,
+    requestId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', controllerInstanceId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+    tool: kind === 'process' ? 'shell_exec' : 'files_read' };
+  const method = kind === 'process' ? 'process.exec' : 'filesystem.execute';
+  const params = { operationId: 'test', ...(kind === 'process' ? { command: 'unused' } : { tool: 'files_read', arguments: {} }) };
+  await createOperationCorrelationStore(settings).begin(original, kind, params, original);
+  const daemon = new GatewayDaemon({ journal: new OperationJournal({ stateDir: null }), telemetry: { execute() {
+    executions++;
+    return kind === 'process' ? { type: 'process.result', exitCode: 0 } : { tool: 'files_read', ok: true };
+  } } });
+  await daemon.handle({ id: 'first', method, params }, () => {});
+  const controller = createProcessController({ dispatchProcessExec: assert.fail, dispatchFilesystem: assert.fail, dispatchCancel: assert.fail,
+    async lookupOperationReceipt(target, operationId, requestDigest) {
+      const frames = [];
+      await daemon.handle({ id: 'lookup', method: 'operation.recover', params: { operationId, requestDigest } }, frame => frames.push(frame));
+      return { response: frames[0] };
+    } }, { operationStore: createOperationCorrelationStore(settings) });
+  assert.deepEqual(await controller.lookupRestoredOperation(original), { ...original, state: 'terminal' });
+  assert.equal(executions, 1);
 });

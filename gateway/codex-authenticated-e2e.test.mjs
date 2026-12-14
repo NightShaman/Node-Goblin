@@ -86,3 +86,45 @@ for (const runtime of ['codex', 'claude', 'gemini']) test(`authenticated ${runti
     assert.equal(done, true); assert.equal(daemon.codex.sessions.size, 0);
   } finally { transport.stop(); listener.close(); await daemon.stop(); fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('Core consumer recovers lost terminal read and ACK over authenticated reconnect without command replay',
+  { skip: !process.env.BURROW_CORE_SOURCE_ROOT, timeout: 8000 }, async t => {
+    const { openRemoteCodexProcess } = await import(`${process.env.BURROW_CORE_SOURCE_ROOT}/src/codex-remote-process.mjs`);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'native-read-'));
+    let tlsServer;
+    const listener = new GatewayControllerListener({ gateways: [{ gatewayId: 'fixture', controllerId: 'controller', secret: 'fixture-only' }],
+      tlsServer: (_options, onSocket) => (tlsServer = new PairedTlsServer(onSocket)) }).listen(7443, '127.0.0.1');
+    const daemon = new GatewayDaemon({ journal: new OperationJournal({ filePath: path.join(root, 'journal') }) });
+    daemon.codex.executable = () => process.execPath;
+    daemon.codex.spawnProcess = (exe, args, options) => spawn(exe, ['-e', 'process.stdin.pipe(process.stdout)'], options);
+    const transport = new OutboundGatewayTransport({ host: 'controller.test', port: 7443, gatewayId: 'fixture', stateDir: root,
+      enrollmentToken: 'fixture-only', ca: 'test-ca', daemon, reconnectMinMs: 5, tlsConnect: () => tlsServer.connect() });
+    t.after(async () => { await transport.stop(); listener.close(); await daemon.stop(); fs.rmSync(root, { recursive: true, force: true }); });
+    const calls = [], lost = new Set();
+    const handle = daemon.handle.bind(daemon);
+    daemon.handle = (request, send) => {
+      calls.push(request.method);
+      return handle(request, response => {
+        const stage = request.params.ack ? 'ack' : 'read';
+        if (response.result?.done && !lost.has(stage)) {
+          lost.add(stage); transport.socket.destroy(); return;
+        }
+        send(response);
+      });
+    };
+    transport.start(); await once(transport, 'authenticated');
+    const proc = await openRemoteCodexProcess(createProcessController(listener), 'fixture', root);
+    let output = '';
+    proc.stdout.on('data', chunk => { output += chunk; });
+    const closed = once(proc, 'close');
+    const exited = once([...daemon.codex.sessions.values()][0].child, 'close');
+    proc.stdin.end('once 🌍');
+    await exited;
+    proc.start();
+    assert.deepEqual(await closed, [0, null]);
+    assert.equal(output, 'once 🌍');
+    assert.deepEqual([...lost], ['read', 'ack']);
+    assert.deepEqual(calls, ['codex.open', 'codex.write', 'codex.close', ...Array(4).fill('codex.read')]);
+    assert.equal(listener.snapshotOperationActivity().operations.length, 0);
+    assert.equal(daemon.codex.sessions.size, 0);
+  });

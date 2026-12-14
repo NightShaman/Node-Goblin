@@ -150,7 +150,7 @@ test('installed Node controller rejects updates during native sessions, then hot
         const count = authentications;
         transport.socket.destroy();
         const outcome = await pending;
-        assert.equal(outcome.error?.message, 'gateway_disconnected');
+        assert.equal(outcome.error?.message, 'outcome_unknown');
         assert.equal(daemon.controllers.has(operationId), true, 'remote operation survives transport disconnect');
         assert.equal(host.activeOperationCount(), 1, 'correlated transport error is not terminal proof');
         await assert.rejects(lifecycle.transition({ modId: 'node-goblin', installed: true, enabled: true, action: 'update', updateStrategy: 'stop-before-start' }),
@@ -158,16 +158,15 @@ test('installed Node controller rejects updates during native sessions, then hot
         assert.equal(current(), old); assert.equal(host.child.pid, pid); assert.equal(host.child.connected, true);
         assert.equal(registry.get('node-goblin'), controller);
         await until(() => authentications > count && transport.authenticated, `${kind} reconnects without controller replacement`);
-        // Existing same-ID reconciliation is deliberate, not an automatic retry.
-        // In-progress is not terminal either, and must not release the first call.
+        // A second execution request is refused while lookup-only reconciliation
+        // owns the lifecycle hold.
         await assert.rejects(call(), /operation_in_progress/);
         assert.ok(host.activeOperationCount() >= 1);
         assert.equal(executions, 1);
         release();
         await until(() => !daemon.controllers.has(operationId) && daemon.journal.inspect(operationId), `${kind} genuine terminal journal entry`);
         assert.equal(host.activeOperationCount() > 0, true, 'unobserved remote completion cannot silently release Core accounting');
-        assert.equal((await call()).ok, true, 'validated journal replay reconciles retained identity');
-        assert.equal(host.activeOperationCount(), 0);
+        await until(() => host.activeOperationCount() === 0, `${kind} validated journal lookup releases the hold`);
         assert.equal(executions, 1, 'journal replay never re-executes remote work');
         assert.equal(await fs.readFile(filePath, 'utf8'), 'once');
       } finally { release(); daemon.telemetry = telemetry; }

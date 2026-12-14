@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { OUTPUT_LIMIT } from './process-output.mjs';
 import os from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
 import process from 'node:process';
@@ -43,7 +44,7 @@ function processEnvironment(ordinary, protectedValues) {
   return Object.fromEntries(entries.values());
 }
 
-export function runProcess(request, { protectedEnv = null, emitEvent, signal, now = () => Date.now() } = {}) {
+export function runProcess(request, { protectedEnv = null, retention = null, emitEvent, signal, now = () => Date.now() } = {}) {
   const startHr = process.hrtime.bigint();
   const startedAt = new Date().toISOString();
   const cwd = request.cwd ? String(request.cwd) : process.cwd();
@@ -75,7 +76,9 @@ export function runProcess(request, { protectedEnv = null, emitEvent, signal, no
   let stopReason = null;
   const timers = [];
 
-  const totalBytes = () => Buffer.byteLength(stdout, 'utf8') + Buffer.byteLength(stderr, 'utf8');
+  let captured = 0, preview = 0, previewFull = false;
+  const limit = retention ? Math.min(OUTPUT_LIMIT, request.maxOutputBytes == null ? OUTPUT_LIMIT : maxOutputBytes) : maxOutputBytes;
+  const previewLimit = retention ? Math.min(DEFAULT_MAX_OUTPUT_BYTES, limit) : limit;
   const secretValues = [...new Set(Object.values(secretEnv || {}).filter(Boolean))].sort((a, b) => b.length - a.length);
   const pending = { stdout: '', stderr: '' };
   const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
@@ -85,32 +88,37 @@ export function runProcess(request, { protectedEnv = null, emitEvent, signal, no
   // multiple chunks.
   const drainRedacted = (stream, final = false) => {
     let source = pending[stream];
-    let text = '';
-    let cursor = 0;
+    let text = secretValues.length ? '' : source;
+    let cursor = secretValues.length ? 0 : source.length;
     while (cursor < source.length) {
+      if (!final && secretValues.some(value => value.length > source.length - cursor && value.startsWith(source.slice(cursor)))) break;
       const secret = secretValues.find((value) => source.startsWith(value, cursor));
       if (secret) {
         text += '[redacted]';
         cursor += secret.length;
         continue;
       }
-      if (!final && secretValues.some((value) => value.startsWith(source.slice(cursor)))) break;
       text += source[cursor++];
     }
     pending[stream] = source.slice(cursor);
-    if (!text) return;
-    const room = Math.max(0, maxOutputBytes - totalBytes());
-    const kept = room > 0 ? truncateUtf8(text, room) : '';
-    if (stream === 'stdout') stdout += kept;
-    else stderr += kept;
-    if (Buffer.byteLength(kept, 'utf8') !== Buffer.byteLength(text, 'utf8') && !truncated) {
+    if (!text || truncated) return;
+    const kept = truncateUtf8(text, limit - captured);
+    captured += Buffer.byteLength(kept);
+    retention?.append(stream, kept);
+    const part = previewFull ? '' : truncateUtf8(kept, previewLimit - preview);
+    preview += Buffer.byteLength(part);
+    if (part !== kept) previewFull = true;
+    if (stream === 'stdout') stdout += part;
+    else stderr += part;
+    if (kept !== text) {
       truncated = true;
       stop('outputLimit');
     }
-    emitEvent?.({ type: 'process.stream', stream, seq: ++seq, data: kept, truncated });
+    if (part || truncated) emitEvent?.({ type: 'process.stream', stream, seq: ++seq, data: part, truncated: truncated || previewFull });
   };
 
   const noteChunk = (stream, chunk) => {
+    if (settled || truncated) return;
     // Terminal evidence and stream events are redacted before accumulation,
     // hashing, journaling, or transport back to the controller.
     pending[stream] += decoders[stream].write(chunk);
@@ -188,10 +196,17 @@ export function runProcess(request, { protectedEnv = null, emitEvent, signal, no
       settled = true;
       for (const timer of timers) clearTimeout(timer);
       signal?.removeEventListener?.('abort', onAbort);
-      pending.stdout += decoders.stdout.end();
-      pending.stderr += decoders.stderr.end();
-      drainRedacted('stdout', true);
-      drainRedacted('stderr', true);
+      // A forced close is not EOF: never publish a possible protected prefix.
+      const interrupted = Boolean(stopReason || closeSignal || !child.stdout.readableEnded || !child.stderr.readableEnded);
+      const unknownTail = interrupted || truncated;
+      if (!interrupted) {
+        pending.stdout += decoders.stdout.end();
+        pending.stderr += decoders.stderr.end();
+        drainRedacted('stdout', true);
+        drainRedacted('stderr', true);
+      }
+      const cause = stopReason || (truncated ? 'outputLimit' : closeSignal ? 'signal' : null);
+      const outputReceipt = retention?.finish({ stopReason: cause, unknownTail: unknownTail || truncated });
       const endedAt = new Date().toISOString();
       const durationMs = Number(process.hrtime.bigint() - startHr) / 1e6;
       const timeoutReason = stopReason === 'timeoutMs' || stopReason === 'deadlineMs' ? stopReason : null;
@@ -213,7 +228,8 @@ export function runProcess(request, { protectedEnv = null, emitEvent, signal, no
         signal: closeSignal,
         cancelled: stopReason === 'abort',
         killed,
-        truncated,
+        truncated: truncated || previewFull || Boolean(retention && unknownTail),
+        ...(outputReceipt ? { outputReceipt, stopReason: cause } : {}),
         timedOut: timeoutReason !== null,
         timeoutReason,
         timeoutMs,

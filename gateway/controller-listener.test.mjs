@@ -132,7 +132,7 @@ test('dispatches process.exec, correlates accepted events terminal response, and
   }
 });
 
-test('disconnect rejects pending work with actionable error and reconnect permits same operationId replay', async () => {
+test('disconnect rejects dispatch retries and reconnect sends a lookup-only request', async () => {
   const { listener, server } = listenerFixture();
   const first = server.connect();
   try {
@@ -141,12 +141,14 @@ test('disconnect rejects pending work with actionable error and reconnect permit
     const outbound = first.messages().find((message) => message.method === 'process.exec');
     first.feed({ type: 'accepted', requestId: outbound.id, ok: true, operationId: 'replay-op', protocolVersion: '1.0' });
     first.destroy();
-    await assert.rejects(pending, (error) => error.code === 'gateway_disconnected' && error.retryable === true && /same operationId/.test(error.message));
+    await assert.rejects(pending, (error) => error.code === 'gateway_disconnected' && error.retryable === false && error.action === 'lookup_operation_after_reconnect');
 
     const second = server.connect();
     authenticate(second);
-    const replay = listener.dispatchProcessExec('gateway-1', { operationId: 'replay-op', executable: process.execPath, args: ['-e', "process.stdout.write('once')"] });
-    const replayOutbound = second.messages().find((message) => message.method === 'process.exec');
+    const replay = listener.recoverOperation('gateway-1', 'process.exec', { operationId: 'replay-op', executable: process.execPath, args: ['-e', "process.stdout.write('once')"] });
+    const replayOutbound = second.messages().find((message) => message.method === 'operation.recover');
+    assert.deepEqual(Object.keys(replayOutbound.params).sort(), ['operationId', 'requestDigest']);
+    assert.equal(second.messages().some((message) => message.method === 'process.exec'), false);
     second.feed({ type: 'response', requestId: replayOutbound.id, ok: true, result: { operationId: 'replay-op', replay: true, outcome: { type: 'process.result', stdout: 'once' } } });
     const result = await replay;
     assert.equal(result.response.result.replay, true);
@@ -288,7 +290,7 @@ test('cancel receipts and duplicate replies cannot steal execution event or acti
   const connection = listener.liveGateway('gateway-1');
   const original = listener.dispatchProcessExec('gateway-1', { operationId: 'owned' });
   const ownerId = socket.messages().at(-1).id;
-  socket.feed({ type: 'accepted', requestId: ownerId, operationId: 'owned' });
+  socket.feed({ type: 'accepted', ok: true, requestId: ownerId, operationId: 'owned' });
   const cancel = listener.dispatchCancel('gateway-1', 'owned');
   const cancelId = socket.messages().at(-1).id;
   socket.feed({ type: 'response', requestId: cancelId, ok: true, result: { operationId: 'owned', cancelling: true } });
@@ -407,4 +409,73 @@ test('close during startup suppresses late listening and closes the late bind', 
   assert.equal(closes, 2);
   await listener.close();
   assert.equal(closes, 2);
+});
+
+for (const method of ['process.exec', 'filesystem.execute']) {
+  for (const oldWorker of [false, true]) {
+    test(`${method} production recovery ${oldWorker ? 'fails closed against an older worker' : 'returns retained evidence'}`, async () => {
+      const { listener, server } = listenerFixture();
+      try {
+        const first = server.connect();
+        authenticate(first);
+        const operationId = 'fixture-operation';
+        const promise = listener.dispatchWithRecovery('gateway-1', method, { operationId });
+        const outcome = oldWorker ? assert.rejects(promise, { code: 'outcome_unknown', retryable: false }) : promise;
+        const original = first.messages().filter(frame => frame.method === method);
+        assert.equal(original.length, 1);
+        first.feed({ type: 'accepted', requestId: original[0].id, operationId, ok: true });
+        first.destroy();
+        await new Promise(resolve => setImmediate(resolve));
+        const second = server.connect();
+        authenticate(second);
+        await new Promise(resolve => setImmediate(resolve));
+        const lookup = second.messages().filter(frame => frame.method);
+        assert.deepEqual(lookup.map(frame => frame.method), ['operation.recover']);
+        assert.deepEqual(Object.keys(lookup[0].params).sort(), ['operationId', 'requestDigest']);
+        const result = { operationId, replay: true, outcome: { fixture: true } };
+        second.feed(oldWorker
+          ? { type: 'error', requestId: lookup[0].id, ok: false, error: { code: 'unknown_method' } }
+          : { type: 'response', requestId: lookup[0].id, ok: true, result });
+        const returned = await outcome;
+        if (!oldWorker) assert.deepEqual(returned.response.result, result);
+        assert.deepEqual(second.messages().filter(frame => frame.method).map(frame => frame.method), ['operation.recover']);
+      } finally { listener.close(); }
+    });
+  }
+}
+
+test('a missing accepted-process response times out without redispatch; reconciliation only sends identity and digest', async () => {
+  const { listener, server } = listenerFixture();
+  try {
+    const socket = server.connect();
+    authenticate(socket);
+    const params = { operationId: 'no-terminal', timeoutMs: 5 };
+    const pending = listener.dispatchWithRecovery('gateway-1', 'process.exec', params, 15);
+    const execute = socket.messages().find(frame => frame.method === 'process.exec');
+    socket.feed({ type: 'accepted', requestId: execute.id, operationId: params.operationId, ok: true });
+    await assert.rejects(pending, { code: 'outcome_unknown', retryable: false });
+    const recovery = listener.recoverOperation('gateway-1', 'process.exec', params, 15);
+    const calls = socket.messages().filter(frame => frame.method);
+    assert.deepEqual(calls.map(frame => frame.method), ['process.exec', 'operation.recover']);
+    assert.deepEqual(Object.keys(calls[1].params).sort(), ['operationId', 'requestDigest']);
+    await assert.rejects(recovery, { code: 'outcome_unknown', retryable: false });
+    assert.equal(listener.liveGateway('gateway-1').pendingRequests.size, 0);
+  } finally { listener.close(); }
+});
+
+test('restored digest lookup sends one receipt query and no execution frame', async () => {
+  const { listener, server } = listenerFixture();
+  try {
+    const socket = server.connect();
+    authenticate(socket);
+    const requestDigest = 'a'.repeat(64);
+    await assert.rejects(listener.lookupOperationReceipt('gateway-1', 'restored', 'invalid'), { code: 'invalid_operation_recovery' });
+    const query = listener.lookupOperationReceipt('gateway-1', 'restored', requestDigest);
+    const [frame] = socket.messages().filter(value => value.method);
+    assert.deepEqual(frame, { id: frame.id, method: 'operation.recover', params: { operationId: 'restored', requestDigest } });
+    const result = { operationId: 'restored', replay: true, outcome: { type: 'process.result', exitCode: 0 } };
+    socket.feed({ type: 'response', requestId: frame.id, ok: true, result });
+    assert.deepEqual((await query).response.result, result);
+    assert.deepEqual(socket.messages().filter(value => value.method), [frame]);
+  } finally { listener.close(); }
 });

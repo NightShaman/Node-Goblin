@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { SAFE_CONTROLLER_ERRORS, SAFE_CONTROLLER_REASONS, controllerError } from './controller-errors.mjs';
 import { registerDesktopTool } from './desktop-tool.mjs';
 import { boundedPending } from '../gateway/lib/pairing.mjs';
@@ -9,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { controllerIdentity } from '../gateway/index.mjs';
-import { GatewayControllerListener, canonicalize, canonicalProcessRequest, normalizeTraceContext } from '../gateway/index.mjs';
+import { GatewayControllerListener, canonicalize, canonicalProcessRequest, requestDigestFromParams, normalizeTraceContext } from '../gateway/index.mjs';
 import { createOperationArchive } from './operation-archive.mjs';
 
 const SETTINGS_NAME = 'targets';
@@ -153,7 +154,7 @@ async function gatewayRecords(settings, secrets) {
     if (!TARGET_ID.test(gatewayId) || !controllerId) return null;
     const secret = await secrets?.get?.(`controller.gateway.${gatewayId}`);
     const publicKey = await secrets?.get?.(`controller.gateway.publicKey.${gatewayId}`) || value.publicKey;
-    return secret ? { gatewayId, controllerId, secret, publicKey, channelBinding: value.channelBinding === true } : (publicKey ? { gatewayId, controllerId, secret: '', publicKey, channelBinding: value.channelBinding === true } : null);
+    return secret ? { gatewayId, controllerId, secret, publicKey, outputEpoch: value.outputEpoch, channelBinding: value.channelBinding === true } : (publicKey ? { gatewayId, controllerId, secret: '', publicKey, outputEpoch: value.outputEpoch, channelBinding: value.channelBinding === true } : null);
   }))).filter(Boolean);
 }
 
@@ -186,7 +187,7 @@ function safeTelemetryDispatch(value, code) {
 const SAFE_GATEWAY_DISPATCH_ERRORS = new Set([
   ...SAFE_CONTROLLER_ERRORS,
   'gateway_not_connected', 'gateway_not_ready', 'gateway_disconnected', 'gateway_dispatch_failed',
-  'operation_id_conflict', 'operation_in_progress', 'protected_redelivery_forbidden', 'protected_delivery_binding_invalid',
+  'operation_id_conflict', 'operation_in_progress', 'outcome_unknown', 'operation_acceptance_not_persisted', 'protected_redelivery_forbidden', 'protected_delivery_binding_invalid',
 ]);
 function safeTelemetryDispatchError(error) {
   const candidate = error?.code || error?.message;
@@ -203,13 +204,25 @@ function serviceError(error) {
   return Object.assign(problem(code, statusCode), { code, ...(safe.reason ? { reason: safe.reason } : {}) });
 }
 
-function dispatchError(envelope, dispatch, operationId) {
+function dispatchError(envelope, dispatch, operationId, legacy = false) {
   const detail = envelope?.error || {};
   const code = SAFE_GATEWAY_DISPATCH_ERRORS.has(detail.code) ? detail.code : 'gateway_dispatch_failed';
   // A peer can echo private request data in any property. Only the known code
   // crosses this error boundary; do not attach the peer response to the Error.
-  const terminal = operationId && detail.operationId === operationId && dispatch?.accepted?.operationId === operationId;
-  return Object.assign(new Error(code), { code, ...(terminal ? { operationState: 'terminal' } : {}) });
+  // Only legacy controllers classify correlated remote errors by acceptance alone.
+  if (legacy && operationId && detail.operationId === operationId && dispatch?.accepted?.operationId === operationId
+      && !['operation_in_progress', 'operation_id_conflict', 'outcome_unknown'].includes(code)) {
+    return Object.assign(new Error(code), { code, operationState: 'terminal' });
+  }
+  const notStarted = !dispatch?.accepted && detail.operationId === operationId && code === 'operation_acceptance_not_persisted';
+  return Object.assign(new Error(code), { code, ...(notStarted ? { operationState: 'not-started' } : {}) });
+}
+
+const ORIGINAL_FIELDS = ['modId', 'controllerInstanceId', 'requestId', 'operationId', 'targetId', 'kind', 'tool'];
+const IPC_ID = /^[a-f0-9-]{36}$/;
+function originalMatches(original, expected) {
+  return ORIGINAL_FIELDS.every(key => typeof original?.[key] === 'string' && original[key] && original[key] === expected?.[key])
+    && IPC_ID.test(original.controllerInstanceId) && IPC_ID.test(original.requestId);
 }
 
 const OPERATIONS_NAME = 'controllerOperations';
@@ -246,7 +259,7 @@ export function createOperationCorrelationStore(settings, { terminalLimit = 256 
     return record;
   };
   return Object.freeze({
-    begin(request, kind, payload) {
+    begin(request, kind, payload, originalIdentity) {
       return transact(async () => {
         const semanticPayload = payload && typeof payload === 'object' && !Array.isArray(payload)
           ? canonicalProcessRequest(payload, kind === 'filesystem' ? 'filesystem.execute' : 'process.exec').params : payload;
@@ -256,6 +269,12 @@ export function createOperationCorrelationStore(settings, { terminalLimit = 256 
         if (existing && (existing.requestDigest !== digest || existing.targetId !== request.targetId || existing.kind !== kind)) {
           throw Object.assign(new Error('operation_correlation_conflict'), { code: 'operation_correlation_conflict' });
         }
+        const tool = kind === 'process' ? 'shell_exec' : payload?.tool;
+        // Local correlation predates method-bound gateway digests. Preserve its
+        // conflict semantics, but only use the wire digest for receipt lookup.
+        const correlation = originalMatches(originalIdentity, { ...originalIdentity, operationId: request.operationId, targetId: request.targetId, kind, tool })
+          ? { gatewayDigest: requestDigestFromParams(payload, kind === 'filesystem' ? 'filesystem.execute' : 'process.exec'),
+              originalIdentity: Object.fromEntries(ORIGINAL_FIELDS.map(key => [key, originalIdentity[key]])) } : {};
         // A second admission permanently revokes the first attempt's right
         // to roll back. No pre-existing dispatch is proof of non-execution.
         if (existing) {
@@ -264,7 +283,9 @@ export function createOperationCorrelationStore(settings, { terminalLimit = 256 
           delete shared.reservation;
           return writeRecord(records, shared);
         }
-        return writeRecord(records, { reservation: crypto.randomUUID(), operationId: request.operationId, parentRunId: request.parentRunId, toolCallId: request.toolCallId,
+        return writeRecord(records, { ...correlation,
+          ...(kind === 'process' && payload?.outputScope ? { outputBinding: requestDigest(payload.outputScope) } : {}),
+          reservation: crypto.randomUUID(), operationId: request.operationId, parentRunId: request.parentRunId, toolCallId: request.toolCallId,
           targetId: request.targetId, kind, requestDigest: digest, state: 'dispatching', terminalReference: null, updatedAt: new Date().toISOString() });
       });
     },
@@ -332,6 +353,7 @@ export function shellExecResult(request, dispatch) {
     durationMs: evidence.durationMs ?? null,
     stdout,
     stderr,
+    ...(evidence.outputReceipt ? { outputReceipt: evidence.outputReceipt } : {}),
     stdoutTruncated: evidence.truncated === true,
     stderrTruncated: evidence.truncated === true,
     stdoutOriginalChars: stdout.length,
@@ -355,19 +377,83 @@ export function createProcessController(service, { logger = console, operationSt
     }
     return error;
   }
+  const operationLifecycle = typeof service.recoverOperation === 'function';
+  function reconcile(targetId, method, params, project, onReconciled) {
+    if (!operationLifecycle || typeof onReconciled !== 'function') return;
+    // Keep only the canonical request inputs (never protected delivery values).
+    // These probes cannot dispatch work, even if the worker has lost its journal.
+    void (async () => {
+      while (!service.recoveryClosed?.()) {
+        await delay(1_000, undefined, { ref: false });
+        if (service.recoveryClosed?.()) return;
+        let result;
+        try {
+          const dispatch = safeTelemetryDispatch(await service.recoverOperation(targetId, method, params), 'gateway_terminal_evidence_missing');
+          const receipt = dispatch?.response?.result;
+          if (dispatch?.response?.ok !== true || receipt?.operationId !== params.operationId || receipt?.replay !== true) continue;
+          result = project(dispatch);
+          await operationStore?.terminal(params.operationId, dispatch);
+        } catch { continue; }
+        onReconciled(result);
+        return;
+      }
+    })().catch(() => {});
+  }
   return Object.freeze({
+    operationLifecycle,
+    ...(typeof service.lookupOperationReceipt === 'function' && typeof operationStore?.get === 'function' ? {
+      async lookupRestoredOperation(original) {
+        if (typeof original?.operationId !== 'string' || !OPERATION_ID.test(original.operationId)) return null;
+        const record = await operationStore.get(original.operationId);
+        if (!originalMatches(original, record?.originalIdentity) || record.operationId !== original.operationId
+          || record.targetId !== original.targetId || record.kind !== original.kind
+          || !['dispatching', 'terminal'].includes(record.state)
+          || typeof record.gatewayDigest !== 'string' || !/^[a-f0-9]{64}$/.test(record.gatewayDigest)) return null;
+        const dispatch = await service.lookupOperationReceipt(record.targetId, record.operationId, record.gatewayDigest);
+        const receipt = dispatch?.response?.result;
+        if (dispatch?.response?.ok !== true || receipt?.operationId !== original.operationId || receipt.replay !== true) return null;
+        const outcome = receipt.outcome;
+        if (original.kind === 'process' ? original.tool !== 'shell_exec' || outcome?.type !== 'process.result'
+          || !(Number.isInteger(outcome.exitCode) || outcome.exitCode === null)
+          : original.kind !== 'filesystem' || outcome?.tool !== original.tool || typeof outcome.ok !== 'boolean') return null;
+        return { ...record.originalIdentity, state: 'terminal' };
+      },
+    } : {}),
     describeHost: targetId => service.describeHost?.(targetId) ?? null,
     async listHosts() {
       if (typeof service.listHosts !== 'function') throw problem('remote_host_listing_unsupported');
       return service.listHosts();
     },
-    async codexRpc({ targetId, method, params }) {
-      const dispatch = await service.dispatchCodex(targetId, method, params);
+    async codexRpc({ targetId, method, params, readProtocol }) {
+      let dispatch;
+      try { dispatch = await service.dispatchCodex(targetId, method, params, readProtocol); }
+      catch (error) {
+        if (method.endsWith('.read') && params?.readProof
+          && ['gateway_not_connected', 'gateway_disconnected', 'gateway_not_ready', 'outcome_unknown'].includes(error?.code))
+          throw Object.assign(new Error('native_read_interrupted'), { code: 'native_read_interrupted' });
+        throw error;
+      }
       if (!dispatch?.response?.ok) throw new Error('codex_transport_failed');
       return dispatch.response.result;
     },
-    async executeProcess(request = {}, { abortSignal = null } = {}) {
-      let dispatched = false, terminal = false, ticket;
+    async readProcessOutput(request) {
+      // Do not even send a locator to another caller or replacement pairing.
+      // The binding is persisted before dispatch, independent of terminal proof.
+      const record = await operationStore?.get(request.operationId);
+      const scope = service.processOutputScope?.(request.targetId, request.operationId, request.outputCaller);
+      if (!scope || record?.kind !== 'process' || record.targetId !== request.targetId
+        || record.outputBinding !== requestDigest(scope)) throw new Error('output_unavailable');
+      return service.readProcessOutput(request);
+    },
+    async executeProcess(request = {}, { abortSignal = null, onReconciled = null, originalIdentity = null } = {}) {
+      // Reject malformed protected delivery before opening a durable dispatch ticket.
+      if (request.protectedValues && Object.entries(request.protectedValues).some(([key, value]) =>
+        !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || typeof value !== 'string' || !value)) {
+        const error = controllerError('protected_delivery_binding_invalid');
+        Object.defineProperty(error, 'operationState', { value: 'not-started' });
+        throw error;
+      }
+      let dispatched = false, terminal = false, ticket, recover;
       try {
         const operationId = String(request.operationId ?? '').trim();
         const targetId = String(request.targetId ?? '').trim();
@@ -379,6 +465,8 @@ export function createProcessController(service, { logger = console, operationSt
         catch (error) { throw new Error(error.message); }
         const telemetryConfiguration = normalizePrivateTelemetryConfiguration(request.telemetryConfiguration);
         const params = { operationId, ...process, ...(request.traceContext ? { traceContext: cleanTraceContext(request.traceContext) } : {}) };
+        const outputScope = service.processOutputScope?.(targetId, operationId, request.outputCaller);
+        if (outputScope) params.outputScope = outputScope;
         if (request.process.cwd) params.cwd = String(request.process.cwd);
         if (request.process.env) params.env = { ...request.process.env };
         if (request.process.timeoutMs != null) params.timeoutMs = Number(request.process.timeoutMs);
@@ -395,14 +483,24 @@ export function createProcessController(service, { logger = console, operationSt
         };
         abortSignal?.throwIfAborted();
         ticket = null; // An uncertain begin must not claim non-dispatch.
-        ticket = await operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'process', params);
+        ticket = await operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'process', params, originalIdentity);
         abortSignal?.throwIfAborted();
         // Values exist only in this transient dispatch object. The listener binds
         // them to its authenticated connection and generated request id.
         const dispatchParams = { ...params, ...(protectedValues ? { protectedValues } : {}),
           ...(telemetryConfiguration ? { telemetryConfiguration } : {}) };
+        const resultRequest = { operationId, targetId, process: { command: process.command, executable: process.executable, args: process.args, cwd: process.cwd } };
+        const project = dispatch => {
+          if (operationLifecycle && dispatch?.response?.ok === true) {
+            if (dispatch.response.result?.operationId !== operationId) throw new Error('gateway_operation_id_mismatch');
+            if (dispatch.response.result?.outcome?.type !== 'process.result') throw new Error('gateway_terminal_evidence_missing');
+          }
+          if (!operationLifecycle && !dispatch?.response?.ok) throw dispatchError(dispatch.response, dispatch, operationId, true);
+          return shellExecResult(resultRequest, dispatch);
+        };
+        recover = () => reconcile(targetId, 'process.exec', params, project, onReconciled);
         let dispatchPromise;
-        try { dispatched = true; dispatchPromise = service.dispatchProcessExec(gatewayId, dispatchParams); }
+        try { dispatched = true; dispatchPromise = service.dispatchProcessExec(gatewayId, dispatchParams, request.outputCaller); }
         catch (error) { throw safeTelemetryDispatchError(error); }
         if (abortSignal?.aborted) cancel();
         else abortSignal?.addEventListener('abort', cancel, { once: true });
@@ -411,7 +509,7 @@ export function createProcessController(service, { logger = console, operationSt
           try { rawDispatch = await dispatchPromise; }
           catch (error) { throw safeTelemetryDispatchError(error); }
           const dispatch = safeTelemetryDispatch(rawDispatch, 'gateway_process_result_invalid');
-          const result = shellExecResult(request, dispatch);
+          const result = project(dispatch);
           terminal = true;
           await operationStore?.terminal(operationId, dispatch);
           return result;
@@ -419,11 +517,16 @@ export function createProcessController(service, { logger = console, operationSt
           abortSignal?.removeEventListener?.('abort', cancel);
         }
       } catch (error) {
-        throw await admissionError(error, ticket, dispatched, terminal);
+        await admissionError(error, ticket, dispatched, terminal);
+        if (dispatched && !terminal && operationLifecycle && error.operationState !== 'not-started') {
+          recover?.();
+          throw Object.assign(new Error('outcome_unknown'), { code: 'outcome_unknown', retryable: false });
+        }
+        throw error;
       }
     },
-    async executeNativeFilesystem(request = {}, { abortSignal = null } = {}) {
-      let dispatched = false, terminal = false, ticket;
+    async executeNativeFilesystem(request = {}, { abortSignal = null, onReconciled = null, originalIdentity = null } = {}) {
+      let dispatched = false, terminal = false, ticket, recover;
       try {
         const operationId = String(request.operationId ?? '').trim();
         const targetId = String(request.targetId ?? '').trim();
@@ -436,8 +539,17 @@ export function createProcessController(service, { logger = console, operationSt
         const cancel = () => { if (!cancelPromise) cancelPromise = Promise.resolve(service.dispatchCancel(gatewayId, operationId)).catch((error) => logger.warn?.('Node Goblin cancellation dispatch failed: cancellation_dispatch_failed')); };
         abortSignal?.throwIfAborted();
         ticket = null; // An uncertain begin must not claim non-dispatch.
-        ticket = await operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'filesystem', params);
+        ticket = await operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'filesystem', params, originalIdentity);
         abortSignal?.throwIfAborted();
+        const project = dispatch => {
+          if (!dispatch?.response?.ok) throw dispatchError(dispatch?.response, dispatch, operationId, !operationLifecycle);
+          const receipt = dispatch.response.result;
+          if (receipt?.operationId !== operationId || (dispatch.accepted && dispatch.accepted.operationId !== operationId)) throw new Error('gateway_operation_id_mismatch');
+          const outcome = receipt.outcome;
+          if (!outcome || typeof outcome !== 'object' || outcome.tool !== request.operation?.tool || typeof outcome.ok !== 'boolean') throw new Error('gateway_terminal_evidence_missing');
+          return { ...outcome, operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId, execution: { kind: 'remote', targetId } };
+        };
+        recover = () => reconcile(targetId, 'filesystem.execute', params, project, onReconciled);
         let dispatchPromise;
         try { dispatched = true; dispatchPromise = service.dispatchFilesystem(gatewayId, { ...params, ...(telemetryConfiguration ? { telemetryConfiguration } : {}) }); }
         catch (error) { throw safeTelemetryDispatchError(error); }
@@ -447,16 +559,18 @@ export function createProcessController(service, { logger = console, operationSt
           try { rawDispatch = await dispatchPromise; }
           catch (error) { throw safeTelemetryDispatchError(error); }
           const dispatch = safeTelemetryDispatch(rawDispatch, 'gateway_filesystem_result_invalid');
-          if (!dispatch?.response?.ok) throw dispatchError(dispatch?.response, dispatch, operationId);
-          const correlated = [dispatch.accepted?.operationId, dispatch.response?.result?.operationId].filter(Boolean);
-          if (correlated.some((id) => id !== operationId)) throw new Error('gateway_operation_id_mismatch');
-          const outcome = dispatch.response.result.outcome;
-          terminal = outcome && typeof outcome === 'object' && outcome.tool === request.operation?.tool && typeof outcome.ok === 'boolean';
+          const result = project(dispatch);
+          terminal = true;
           await operationStore?.terminal(operationId, dispatch);
-          return { ...dispatch.response.result.outcome, operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId, execution: { kind: 'remote', targetId } };
+          return result;
         } finally { abortSignal?.removeEventListener?.('abort', cancel); }
       } catch (error) {
-        throw await admissionError(error, ticket, dispatched, terminal);
+        await admissionError(error, ticket, dispatched, terminal);
+        if (dispatched && !terminal && operationLifecycle && error.operationState !== 'not-started') {
+          recover?.();
+          throw Object.assign(new Error('outcome_unknown'), { code: 'outcome_unknown', retryable: false });
+        }
+        throw error;
       }
     },
   });
@@ -657,7 +771,7 @@ export async function createControllerService({ settings, secrets, listenerFacto
         const previousPublicKey = await secrets?.get?.(publicKeyName);
         const gateways = Array.isArray(previousGateways) ? previousGateways.map((entry) => ({ ...entry })) : [];
         const index = gateways.findIndex((entry) => entry?.gatewayId === gatewayId);
-        const trusted = { gatewayId, controllerId: pairing.controllerId, channelBinding: true };
+        const trusted = { gatewayId, controllerId: pairing.controllerId, channelBinding: true, outputEpoch: crypto.randomUUID() };
         if (index < 0) gateways.push(trusted); else gateways[index] = trusted;
         await intent(gatewayId, true);
         try {
@@ -668,7 +782,7 @@ export async function createControllerService({ settings, secrets, listenerFacto
           const current = listener?.preparePendingApproval?.(gatewayId);
           if (generation(gatewayId) !== token || !current || current.nonce !== pairing.nonce || current.generation !== pairing.generation) throw new Error('pairing_commit_failed');
           await intent(gatewayId, false);
-          if (generation(gatewayId) !== token || !listener?.commitPendingApproval?.(gatewayId, pairing)) throw new Error('pairing_commit_failed');
+          if (generation(gatewayId) !== token || !listener?.commitPendingApproval?.(gatewayId, { ...pairing, outputEpoch: trusted.outputEpoch })) throw new Error('pairing_commit_failed');
         } catch {
           try { await intent(gatewayId, true); } catch {}
           // Restore only this serialized transaction's snapshot on failure.
@@ -721,7 +835,7 @@ export async function createControllerService({ settings, secrets, listenerFacto
         listener?.revokeGateway?.(id);
         const gateways = await settings.get(CONTROLLER_GATEWAYS_NAME, []);
         const remaining = gateways.filter((entry) => entry.gatewayId !== id);
-        remaining.push(identity);
+        remaining.push({ ...identity, outputEpoch: crypto.randomUUID() });
         secretValues.add(secret);
         await secrets.set(`controller.gateway.${id}`, secret);
         await settings.set(CONTROLLER_GATEWAYS_NAME, remaining);
@@ -744,21 +858,37 @@ export async function createControllerService({ settings, secrets, listenerFacto
       : records.map(({ gatewayId }) => ({ gatewayId, status: 'disconnected', connected: false, connectedAt: null, lastSeenAt: null, activeOperations: [], name: null, version: null, protocolVersion: null })),
     listOperationActivity: (options) => listener?.listOperationActivity?.(options) ?? [],
     snapshotOperationActivity: () => listener?.snapshotOperationActivity?.() ?? { available: false, maxEntries: null, operations: [] },
-    async dispatchCodex(gatewayId, method, params) {
+    async dispatchCodex(gatewayId, method, params, readProtocol) {
       if (!listening) throw Object.assign(controllerError(startError || 'controller_not_running', startReason), { operationState: 'not-started' });
-      return listener.dispatchCodex(gatewayId, method, params);
+      return listener.dispatchCodex(gatewayId, method, params, readProtocol);
     },
     async dispatchDesktop(gatewayId, params) {
       if (!listening) throw Object.assign(controllerError(startError || 'controller_not_running', startReason), { operationState: 'not-started' });
       return listener.dispatchDesktop(gatewayId, params);
     },
-    async dispatchProcessExec(gatewayId, params) {
+    processOutputScope: (...args) => listener?.processOutputScope?.(...args),
+    async readProcessOutput(request) {
+      if (!listening) throw new Error('output_unavailable');
+      return redact(await listener.readProcessOutput(request), [...secretValues]);
+    },
+    async dispatchProcessExec(gatewayId, params, outputCaller) {
+      if (params.outputScope && listener?.processOutputScope?.(gatewayId, params.operationId, outputCaller) !== params.outputScope)
+        throw Object.assign(new Error('output_pairing_changed'), { operationState: 'not-started' });
       if (!listening) throw Object.assign(controllerError(startError || 'controller_not_running', startReason), { operationState: 'not-started' });
-      return redact(await listener.dispatchProcessExec(gatewayId, params), [...secretValues]);
+      return redact(await listener.dispatchWithRecovery(gatewayId, 'process.exec', params), [...secretValues]);
     },
     async dispatchFilesystem(gatewayId, params) {
       if (!listening) throw Object.assign(controllerError(startError || 'controller_not_running', startReason), { operationState: 'not-started' });
-      return redact(await listener.dispatchFilesystem(gatewayId, params), [...secretValues]);
+      return redact(await listener.dispatchWithRecovery(gatewayId, 'filesystem.execute', params), [...secretValues]);
+    },
+    recoveryClosed: () => closed,
+    async recoverOperation(gatewayId, method, params) {
+      if (!listening) throw controllerError('controller_not_running');
+      return redact(await listener.recoverOperation(gatewayId, method, params), [...secretValues]);
+    },
+    async lookupOperationReceipt(gatewayId, operationId, requestDigest) {
+      if (!listening) throw controllerError('controller_not_running');
+      return redact(await listener.lookupOperationReceipt(gatewayId, operationId, requestDigest), [...secretValues]);
     },
     async dispatchCancel(gatewayId, operationId) {
       if (!listening) throw Object.assign(controllerError(startError || 'controller_not_running', startReason), { operationState: 'not-started' });

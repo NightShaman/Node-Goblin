@@ -7,6 +7,7 @@ const RELEASE_VERSION = readFileSync(new URL('../VERSION', import.meta.url), 'ut
 import process from 'node:process';
 import { OperationJournal } from './journal.mjs';
 import { PROTOCOL_VERSION, normalizeTraceContext, operationIdFromRequest, requestDigestFromParams } from './protocol.mjs';
+import { ProcessOutput } from './process-output.mjs';
 import { runProcess } from './process-runner.mjs';
 import { runFilesystem } from './filesystem-runner.mjs';
 import { createGatewayTelemetry } from './otel-runtime.mjs';
@@ -21,6 +22,7 @@ export class GatewayDaemon {
     this.error = error;
     this.now = now;
     this.journal = journal;
+    this.processOutput = stateDir ? new ProcessOutput(stateDir, now) : null;
     this.identity = {
       name: 'burrow-host-gateway',
       version: RELEASE_VERSION,
@@ -50,7 +52,7 @@ export class GatewayDaemon {
     const params = message.params && typeof message.params === 'object' ? message.params : {};
     if (isPrivateProcessMethod(method)) {
       try {
-        const result = await this.codex.handle(method, params, this.secureTransportContext);
+        const result = await this.codex.handle(method, params, this.secureTransportContext, message.readProtocol);
         send({ type: 'response', requestId: message.id ?? null, ok: true, result });
       } catch (error) { this.sendProtocolError(message.id ?? null, error instanceof AntigravityError ? error.message : 'codex_transport_failed', {}, send); }
       return;
@@ -98,6 +100,40 @@ export class GatewayDaemon {
     }
     if (this.stopping) {
       this.sendProtocolError(message.id ?? null, 'gateway_stopping', {}, send);
+      return;
+    }
+    const outputOwner = [this.secureTransportContext?.gatewayId, this.secureTransportContext?.outputOwner];
+    if (method === 'process.output' || params.outputScope != null) {
+      const gatewayId = this.secureTransportContext?.gatewayId;
+      if (!gatewayId || !this.processOutput || !['process.exec', 'process.output'].includes(method)
+        || typeof params.operationId !== 'string' || typeof params.outputScope !== 'string'
+        || !/^shell-[0-9a-f]{24}$/.test(params.operationId) || !/^[a-f0-9]{64}$/.test(params.outputScope)) throw new Error('output_invalid');
+      if (method === 'process.output') {
+        if (Object.keys(params).some(key => !['operationId', 'outputScope', 'stream', 'offsetBytes', 'maxBytes'].includes(key))) throw new Error('output_invalid');
+        const receipt = this.processOutput.read(outputOwner, params);
+        send({ type: 'response', requestId: message.id, ok: true, result: { ...receipt, operationId: params.operationId } });
+        return;
+      }
+    }
+    if (method === 'operation.recover') {
+      const { operationId, requestDigest } = params;
+      const respond = (ok, payload) => send({ type: 'response', requestId: message.id ?? null, ok, ...payload });
+      if (params.protectedValues != null || params.protectedDelivery != null) {
+        respond(false, { error: { code: 'protected_redelivery_forbidden' } });
+        return;
+      }
+      if (typeof operationId !== 'string' || !operationId || typeof requestDigest !== 'string' || !/^[a-f0-9]{64}$/.test(requestDigest)) {
+        respond(false, { error: { code: 'invalid_operation_recovery' } });
+        return;
+      }
+      const replay = this.journal.inspect(operationId, this.now(), { readOnly: true });
+      if (replay?.requestDigest === requestDigest) {
+        respond(true, { result: { operationId, replay: true, outcome: replay.result } });
+        return;
+      }
+      const knownDigest = replay?.requestDigest ?? this.controllers.get(operationId)?.requestDigest;
+      const code = knownDigest && knownDigest !== requestDigest ? 'operation_id_conflict' : 'outcome_unknown';
+      respond(false, { error: { code, operationId } });
       return;
     }
     if (method !== 'process.exec' && method !== 'filesystem.execute') throw new Error('unknown_method');
@@ -152,6 +188,19 @@ export class GatewayDaemon {
       return;
     }
 
+    let reserved;
+    try { reserved = this.journal.reserve(operationId, requestDigest); }
+    catch {
+      this.sendProtocolError(message.id ?? null, 'operation_acceptance_not_persisted', { operationId }, send);
+      return;
+    }
+    if (!reserved) {
+      const acceptedDigest = this.journal.acceptedDigest(operationId);
+      const code = /^[a-f0-9]{64}$/.test(acceptedDigest) && acceptedDigest !== requestDigest ? 'operation_id_conflict' : 'outcome_unknown';
+      send({ type: 'response', requestId: message.id ?? null, ok: false, error: { code, operationId } });
+      return;
+    }
+
     const controller = new AbortController();
     this.controllers.set(operationId, { controller, requestDigest });
     send({ type: 'accepted', requestId: message.id ?? null, ok: true, operationId, protocolVersion: PROTOCOL_VERSION });
@@ -166,7 +215,9 @@ export class GatewayDaemon {
         traceContext,
         ...(telemetryConfiguration ? { telemetryConfiguration } : {}),
         operation: () => method === 'process.exec'
-          ? runProcess(safeParams, { protectedEnv: protectedValues, signal: controller.signal, now: this.now, emitEvent: (event) => {
+          ? runProcess(safeParams, {
+            retention: safeParams.outputScope ? this.processOutput.begin(outputOwner, operationId, safeParams.outputScope) : null,
+            protectedEnv: protectedValues, signal: controller.signal, now: this.now, emitEvent: (event) => {
             if (event.type === 'process.terminal') terminalEvent = event;
             else send({ ...event, operationId });
           } })
@@ -208,6 +259,7 @@ export class GatewayDaemon {
   }
 
   async stop() {
+    clearInterval(this.processOutput?.timer);
     this.codex.closeAll();
     if (this.rl) this.rl.close();
     if (this.output !== process.stdout && typeof this.output.end === 'function') this.output.end();

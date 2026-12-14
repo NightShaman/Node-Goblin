@@ -129,6 +129,7 @@ export function runManagerHost({ input = process.stdin, output = process.stdout,
     catch { send('fatal', { code: 'invalid_configuration' }); return stop(); }
     try {
       daemon = new GatewayDaemon({
+        stateDir: message.stateDir,
         journal: new OperationJournal({ stateDir: message.stateDir }),
         desktop: new WindowsDesktop({ enabled: false }),
         identity: { transport: 'tls-jsonl-outbound' },

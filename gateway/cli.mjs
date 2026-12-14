@@ -19,6 +19,7 @@ if (process.env.BURROW_GATEWAY_CONTROLLER_URL) {
   if (!stateDir) throw new Error('BURROW_GATEWAY_STATE_DIR is required for Node Goblin network transport');
   if (!process.env.BURROW_GATEWAY_ID?.trim()) throw new Error('BURROW_GATEWAY_ID is required for Node Goblin network transport');
   const daemon = new GatewayDaemon({
+    stateDir,
     journal: new OperationJournal({ stateDir }),
     desktop: process.platform === 'win32' ? new WindowsDesktop({ enabled: process.env.BURROW_GATEWAY_WINDOWS_DESKTOP === '1' }) : null,
     identity: { transport: 'tls-jsonl-outbound' },
@@ -50,7 +51,7 @@ if (process.env.BURROW_GATEWAY_CONTROLLER_URL) {
     try { writePairingCode(stateDir, { gatewayId, pairingCode }); } catch {}
   });
 } else {
-  service = new GatewayDaemon();
+  service = new GatewayDaemon({ journal: new OperationJournal({ stateDir: process.env.BURROW_GATEWAY_STATE_DIR }) });
   service.start();
 }
 

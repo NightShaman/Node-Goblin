@@ -21,6 +21,7 @@ The daemon accepts one JSON request per line and emits JSON lines. Protocol vers
 | `hello` | None | Name, implementation version, protocol version, transport, current host metadata |
 | `health` | None | Status and active operation IDs |
 | `telemetry.configure` | `{enabled, endpoint?, headers?, destinations?}` | Validated in-memory telemetry configuration status |
+| `process.output` | Authenticated scoped shell operation, stream, UTF-8 byte offset and optional page size | Private read-only page; no dispatch or replay |
 | `process.exec` | Operation ID and process options | Accepted envelope, stream/terminal events, terminal response |
 | `filesystem.execute` | Operation ID, tool, arguments | Accepted envelope and terminal filesystem result |
 | `cancel` | `operationId` | `{operationId, cancelling}`; cancellation request is not terminal evidence |
@@ -56,7 +57,7 @@ or a shell command string. `command` uses `shell: true`; `executable` with an ar
 | `env` | String-coerced environment additions over the daemon environment |
 | `timeoutMs` | Positive integer; default 30,000 ms |
 | `deadlineMs` | Optional absolute deadline using the supplied clock |
-| `maxOutputBytes` | Positive integer; combined captured stdout/stderr cap, default 1 MiB; overflow truncates capture and requests process/group termination, escalating from SIGTERM to SIGKILL after one second if still unsettled |
+| `maxOutputBytes` | Positive integer; combined captured stdout/stderr cap, default 1 MiB (8 MiB for negotiated shell retention); overflow truncates capture and requests process/group termination, escalating from SIGTERM to SIGKILL after one second if still unsettled |
 | `operationId` | Explicit identifier; daemon can derive a hash when absent, but controller HTTP execution requires it |
 | `protectedBindingMetadata` | Safe binding metadata retained for digest/correlation |
 | `protectedValues` and `protectedDelivery` | Internal authenticated one-shot delivery; not ordinary persisted request data |
@@ -72,6 +73,27 @@ An `accepted` envelope includes the operation ID and protocol version. `process.
 A successful transport response does not imply process success. Inspect `exitCode`, `timedOut`, `cancelled`, `signal`, and truncation. The Core adapter treats exit code zero with neither cancellation nor timeout as a successful shell tool result.
 
 On POSIX, child processes start detached and termination targets the process group. Cancellation and timeout first send SIGTERM, then attempt SIGKILL after one second, with a fallback settlement timer. This is process lifecycle management, not full containment of processes that escape the group.
+
+## Retained remote shell output
+
+An authenticated gateway with a state directory advertises `gateway.processOutput: 1`. Only a scoped Core shell request on that connection negotiates retention. The ordinary preview remains at most 1 MiB combined and the 2 MiB serialized JSONL frame limit still applies (including escapes). Preview truncation no longer stops a negotiated command. The default **hard stop is 8 MiB combined** of redacted UTF-8 text, not raw child bytes. Explicit `maxOutputBytes` remains a hard stop. Older peers, unscoped calls and stdio retain the original 1 MiB default. There is no automatic retry with another policy.
+
+Use `shell_exec` with no command or process options, on the original assigned `executionTarget`:
+
+```json
+{"outputRead":{"operationId":"shell-0123456789abcdef01234567","stream":"stdout","offsetBytes":0,"maxBytes":16384}}
+```
+
+Copy `outputReceipt.operationId` from the original call, even on an unknown outcome. Pages return `content` and `outputReceipt`; repeat per `stdout` / `stderr` using `nextOffsetBytes` until null. Offsets must be UTF-8 boundaries; page sizes are 4–16384 bytes, default 16384. If provider delivery clips a page, repeat at the same offset with a smaller size. A page says nothing about exit status and cannot settle an operation hold. The original receipt is a snapshot; re-read for current availability.
+
+- `complete`: the entire decoded, protected-value-redacted output was captured. `stdoutBytes` / `stderrBytes` count retained text, not preview lengths.
+- `partial`: a published prefix only. `reason` distinguishes `unfinished` (live or crashed), `quota`, storage failure, and process stops. `stopReason` preserves the first trigger. `unknownTail` marks interruption; pending decoder bytes and possible protected prefixes are not released on forced close.
+- `expired`: one hour since capture began. The gateway sweeps at startup and once per minute, retaining an expired marker for one further hour.
+- `unavailable`: no authorized receipt, unsupported peer, unavailable storage, failed authentication, invalid page or missing/evicted correlation. A dispatch error may leave the outcome unknown; try a read, not another command.
+
+Core recomputes the agent/session/assignment binding, re-resolves the current assignment and provider on every page, and uses dedicated read-only IPC. The controller persists a hash of the pairing- and operation-bound scope before dispatch and checks it before sending a lookup. Trust replacement invalidates access. Controller correlation keeps at most 256 completed operations plus unresolved operations; eviction may deny access before expiry. A locator alone grants no access. The scoped read is independent of `operation.recover` and native process read proofs.
+
+Gateway state `process-output-v1` assumes one writer per state directory. Only redacted text enters the spool. AES-256-GCM block keys require both a private local key and the controller-derived operation scope. Block names and positions are authenticated. Synchronous 64 KiB block writes with flush and atomic manifest replacement apply pipe backpressure instead of queuing unbounded buffers; a crash may lose an unpublished tail. Quotas: 128 MiB data plus bounded metadata/encryption overhead, 256 operation directories including expiry markers. Quota exhaustion never silently substitutes a preview for full coverage. Protect gateway state and normal operator traces separately; the existing bounded journal/trace previews do not inherit spool encryption or expiry.
 
 ## Protected values
 
@@ -92,7 +114,9 @@ flowchart TD
   J -->|Yes and different digest| CONFLICT[Operation ID conflict]
   J -->|No| A{Operation active?}
   A -->|Yes| BUSY[In progress or conflict]
-  A -->|No| RUN[Accept and execute]
+  A -->|No| ID{Previously accepted?}
+  ID -->|Yes| UNKNOWN[Outcome unknown or conflict]
+  ID -->|No| RUN[Record acceptance then execute]
   RUN --> STORE[Store terminal outcome]
   STORE --> RES[Return response]
 ```
@@ -101,11 +125,11 @@ flowchart TD
 
 *On narrow screens, scroll the diagram horizontally to read all labels.*
 
-The journal defaults to five minutes from completion and at most 256 completed operations across process and filesystem work. Capacity eviction removes the oldest retained entries; replay does not refresh their expiry. Entries are expired/evicted, so ID reuse outside that retained window can execute again.
+The journal defaults to five minutes from completion and at most 256 completed operations across process and filesystem work. Capacity eviction removes the oldest retained entries; replay does not refresh their expiry. Result expiry and eviction do not remove the separate acceptance record.
 
-With a state directory or explicit journal file, completed outcomes are saved in `operations.json` (or that file); without either, the journal is memory-only. Only completed outcomes are journaled, not active work or thrown execution failures. A crash between side effects and journal persistence leaves an ambiguous result. The implementation therefore provides bounded completed-operation replay, not a universal exactly-once guarantee.
+Use `operation.recover` with `operationId` and the canonical `requestDigest` of the original request. It returns the retained outcome or `outcome_unknown` and never accepts or dispatches work. Do not fall back to execution if the worker does not support lookup. The Mod controller makes one bounded lookup after an ambiguous disconnect and reports `outcome_unknown` if the node cannot provide an outcome. Core keeps an unresolved operation busy. The controller can continue bounded receipt-only probes for terminal evidence, including after recovery from persisted identity. A missing result does not authorize another dispatch. Do not send protected values. Reuse the original ID only to recover its outcome; use a distinct ID for intentionally new work.
 
-Before retrying a mutating operation after uncertainty, inspect host-side effects. Reuse the same operation ID only with an unchanged request and an understood replay window.
+On Linux with a state directory, acceptance markers containing only request digests live alongside `operations.json` in `operations.json.accepted`. The gateway syncs the marker file and directory before dispatch, and fails closed with `operation_acceptance_not_persisted` if this is not possible. On Windows the gateway checks existing file markers first and commits the operation ID and digest in `operations.json.acceptance.sqlite` using SQLite FULL synchronization with a persistent rollback journal. A failed commit prevents acknowledgement and execution. Keep the database and its journal with the state directory. Markers are not pruned with results; deleting the state directory loses that protection. Without a state directory or explicit journal file, duplicate admission protection is memory-only, but lookup remains non-executing. Existing on-disk receipts with known digests seed acceptance markers on upgrade; acceptance no longer recorded anywhere in the old version cannot be reconstructed. A crash can still leave the outcome unknown, not necessarily unexecuted.
 
 ## Stdio development example
 
@@ -199,3 +223,7 @@ Install the managed Linux `agy` CLI or configure the gateway service’s optiona
 Use `antigravity.write`, `antigravity.read` and `antigravity.close` with the same operation and shapes as Codex. ACP stdout is forwarded through private `read.data`; stderr is not exposed. Close without a signal to send EOF and drain until `done`; close with `SIGTERM` or `SIGKILL` to cancel. The credential is staged only for the process lifetime while `.gemini` native conversation state is retained.
 
 Run `node --test gateway/antigravity-transport.test.mjs` from this repository on Linux. The fixture uses synthetic token material and a disposable CLI; it does not contact Google or read existing OAuth material.
+
+### Negotiated native transport reads
+
+For private process sessions negotiating readProtocol 1, one immutable read page remains charged to the existing buffer until the receiving Core stream accepts it and acknowledges its sequence. Only reads and their ACKs can retry. The daemon terminates the child on disconnect as before. Reattachment requires the same pairing, gateway, transport instance, operation, runtime and volatile proof. Outstanding reads and final ACK receipts have a bounded 60-second recovery window; disconnect, pressure and close do not renew an earlier deadline. Lost state, restart or expiry cannot authorize a replacement process. Legacy peers retain destructive reads. This is distinct from retained shell output and never journals private native RPC content.

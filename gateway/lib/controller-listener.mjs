@@ -1,3 +1,4 @@
+import { requestDigestFromParams } from './protocol.mjs';
 import { isPrivateProcessMethod } from './codex-process.mjs';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -24,7 +25,7 @@ function optionalText(value, max = 255) {
 
 function safeGatewayMetadata(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return { name: null, version: null, protocolVersion: null };
-  return { name: optionalText(value.name), version: optionalText(value.version), protocolVersion: optionalText(value.protocolVersion) };
+  return { ...(value.processOutput === 1 ? { processOutput: 1 } : {}), name: optionalText(value.name), version: optionalText(value.version), protocolVersion: optionalText(value.protocolVersion) };
 }
 
 function operationOutcome(message, method) {
@@ -50,6 +51,7 @@ function toGatewayRecords(gateways = []) {
   return new Map(gateways.map((gateway) => [
     requireText(gateway.gatewayId, 'gateway_id'),
     {
+      outputEpoch: gateway.outputEpoch || null,
       channelBinding: gateway.channelBinding === true,
       controllerId: requireText(gateway.controllerId ?? 'controller', 'controller_id'),
       ...(gateway.publicKey ? { publicKey: requireText(gateway.publicKey, 'public_key'), secret: gateway.secret || null } : { secret: requireText(gateway.secret, 'secret') }),
@@ -76,11 +78,11 @@ export function controllerAuthenticationProof(secret, gatewayId, nonce) {
 }
 
 function disconnectError(gatewayId) {
-  const error = new Error(`gateway ${gatewayId} disconnected before terminal response; retry with the same operationId after reconnect`);
+  const error = new Error(`gateway ${gatewayId} disconnected before terminal response; outcome unknown; use operation.recover after reconnect`);
   error.code = 'gateway_disconnected';
   error.gatewayId = gatewayId;
-  error.retryable = true;
-  error.action = 'retry_same_operation_id_after_reconnect';
+  error.retryable = false;
+  error.action = 'lookup_operation_after_reconnect';
   return error;
 }
 
@@ -180,13 +182,13 @@ class GatewayConnection extends EventEmitter {
     clearTimeout(this.authTimer);
     this.state = 'ready';
     this.health = { status: 'ok', activeOperations: [] };
-    this.send({ type: 'auth.ok', connectionId: this.connectionId });
+    this.send({ type: 'auth.ok', connectionId: this.connectionId, nativePairingId: this.listener.nativePairingId(gatewayId) });
     this.listener.emit('gatewayAuthenticated', { gatewayId, connection: this });
   }
 
   onGatewayMessage(message) {
     if (!message || typeof message !== 'object') return;
-    if (message.type === 'accepted' && message.requestId != null && typeof message.operationId === 'string') {
+    if (message.type === 'accepted' && message.ok === true && message.requestId != null && typeof message.operationId === 'string') {
       const pending = this.pendingRequests.get(message.requestId);
       if (pending && ['process.exec', 'filesystem.execute'].includes(pending.method)
         && pending.operationId === message.operationId
@@ -201,7 +203,7 @@ class GatewayConnection extends EventEmitter {
     }
     if (message.type === 'response' && message.requestId != null) {
       const pending = this.pendingRequests.get(message.requestId);
-      const privateResponse = isPrivateProcessMethod(pending?.method) || pending?.method === 'desktop.execute';
+      const privateResponse = isPrivateProcessMethod(pending?.method) || ['desktop.execute', 'operation.recover', 'process.output'].includes(pending?.method);
       if (pending) {
         this.pendingRequests.delete(message.requestId);
         const operationId = pending.operationId;
@@ -216,11 +218,14 @@ class GatewayConnection extends EventEmitter {
     }
     if (message.type === 'error' && message.requestId != null) {
       const pending = this.pendingRequests.get(message.requestId);
-      const privateResponse = isPrivateProcessMethod(pending?.method) || pending?.method === 'desktop.execute';
+      const privateResponse = isPrivateProcessMethod(pending?.method) || ['desktop.execute', 'operation.recover', 'process.output'].includes(pending?.method);
       if (pending) {
         this.pendingRequests.delete(message.requestId);
         this.listener.recordResponse(this.gatewayId, pending, message);
-        pending.reject(Object.assign(new Error(message?.error?.code || 'gateway_error'), { code: message?.error?.code || 'gateway_error', envelope: message }));
+        const code = message?.error?.code || 'gateway_error';
+        const notStarted = ['process.exec', 'filesystem.execute'].includes(pending.method) && !pending.accepted
+          && code === 'operation_acceptance_not_persisted' && pending.operationId === message.error.operationId;
+        pending.reject(Object.assign(new Error(code), { code, envelope: message, ...(notStarted ? { operationState: 'not-started' } : {}) }));
       }
       if (!privateResponse && pending) this.listener.emit('gatewayProtocolError', { gatewayId: this.gatewayId, message });
       return;
@@ -235,13 +240,21 @@ class GatewayConnection extends EventEmitter {
     }
   }
 
-  dispatch(method, params = {}) {
+  dispatch(method, params = {}, timeoutMs = 0, readProtocol) {
     if (this.state !== 'ready') return Promise.reject(Object.assign(new Error('gateway_not_ready'), { code: 'gateway_not_ready', operationState: 'not-started' }));
     const requestId = crypto.randomUUID();
     const entry = { requestId, method, operationId: optionalText(params.operationId, 256), startedAt: new Date().toISOString(), accepted: null, events: [], resolve: null, reject: null };
+    let timer;
     const promise = new Promise((resolve, reject) => {
-      entry.resolve = resolve;
-      entry.reject = reject;
+      entry.resolve = value => { clearTimeout(timer); resolve(value); };
+      entry.reject = error => { clearTimeout(timer); reject(error); };
+      if (timeoutMs > 0) timer = setTimeout(() => {
+        this.pendingRequests.delete(requestId);
+        this.listener.recordDisconnected(this.gatewayId, entry);
+        if (this.activeOperationRequests.get(entry.operationId) === requestId) this.activeOperationRequests.delete(entry.operationId);
+        this.health.activeOperations = [...this.activeOperationRequests.keys()];
+        entry.reject(Object.assign(new Error('outcome_unknown'), { code: 'outcome_unknown', retryable: false }));
+      }, timeoutMs);
     });
     this.pendingRequests.set(requestId, entry);
     this.listener.recordDispatch(this.gatewayId, entry);
@@ -255,7 +268,7 @@ class GatewayConnection extends EventEmitter {
         connectionId: this.connectionId,
       },
     } : params;
-    this.send({ id: requestId, method, params: boundParams });
+    this.send({ id: requestId, method, params: boundParams, ...(readProtocol === 1 ? { readProtocol } : {}) });
     return promise;
   }
 
@@ -340,12 +353,12 @@ export class GatewayControllerListener extends EventEmitter {
     const entry = this.preparePendingApproval(gatewayId);
     const connection = this.connections.get(gatewayId);
     if (!entry || entry.nonce !== expected.nonce || entry.publicKey !== expected.publicKey || entry.generation !== expected.generation) return null;
-    this.gatewayRecords.set(gatewayId, { controllerId: entry.controllerId, publicKey: entry.publicKey, channelBinding: true, secret: null });
+    this.gatewayRecords.set(gatewayId, { outputEpoch: expected.outputEpoch || crypto.randomUUID(), controllerId: entry.controllerId, publicKey: entry.publicKey, channelBinding: true, secret: null });
     this.pending.delete(gatewayId);
     clearTimeout(connection.authTimer);
     connection.state = 'ready';
     connection.health = { status: 'ok', activeOperations: [] };
-    connection.send({ type: 'auth.ok', connectionId: connection.connectionId });
+    connection.send({ type: 'auth.ok', connectionId: connection.connectionId, nativePairingId: this.nativePairingId(gatewayId) });
     const approved = { ...entry, status: 'approved' };
     this.emit('gatewayPairingApproved', approved);
     this.emit('gatewayAuthenticated', { gatewayId, connection });
@@ -441,7 +454,7 @@ export class GatewayControllerListener extends EventEmitter {
   }
 
   recordDispatch(gatewayId, pending) {
-    if (isPrivateProcessMethod(pending.method) || !pending.operationId || pending.method === 'cancel' || this.liveGateway(gatewayId)?.activeOperationRequests.has(pending.operationId)) return;
+    if (isPrivateProcessMethod(pending.method) || !pending.operationId || ['cancel', 'operation.recover', 'process.output'].includes(pending.method) || this.liveGateway(gatewayId)?.activeOperationRequests.has(pending.operationId)) return;
     this.putActivity({ gatewayId, operationId: pending.operationId, kind: pending.method === 'filesystem.execute' ? 'filesystem' : 'process', state: 'dispatching', replay: false, reconnectRequired: false, terminalOutcome: null, startedAt: pending.startedAt, endedAt: null, durationMs: null });
   }
 
@@ -451,7 +464,7 @@ export class GatewayControllerListener extends EventEmitter {
   }
 
   recordResponse(gatewayId, pending, message) {
-    if (isPrivateProcessMethod(pending?.method) || !pending?.operationId || pending.method === 'cancel'
+    if (isPrivateProcessMethod(pending?.method) || !pending?.operationId || ['cancel', 'operation.recover', 'process.output'].includes(pending.method)
       || (this.liveGateway(gatewayId)?.activeOperationRequests.has(pending.operationId) && this.liveGateway(gatewayId)?.activeOperationRequests.get(pending.operationId) !== pending.requestId)) return;
     const endedAt = new Date().toISOString();
     const outcome = operationOutcome(message, pending.method);
@@ -459,7 +472,7 @@ export class GatewayControllerListener extends EventEmitter {
   }
 
   recordDisconnected(gatewayId, pending) {
-    if (isPrivateProcessMethod(pending?.method) || !pending?.operationId || pending.method === 'cancel'
+    if (isPrivateProcessMethod(pending?.method) || !pending?.operationId || ['cancel', 'operation.recover', 'process.output'].includes(pending.method)
       || (this.liveGateway(gatewayId)?.activeOperationRequests.has(pending.operationId) && this.liveGateway(gatewayId)?.activeOperationRequests.get(pending.operationId) !== pending.requestId)) return;
     this.putActivity({ ...(this.activity.find((entry) => entry.gatewayId === gatewayId && entry.operationId === pending.operationId) || {}), gatewayId, operationId: pending.operationId, kind: pending.method === 'filesystem.execute' ? 'filesystem' : 'process', state: 'interrupted', replay: false, reconnectRequired: true, terminalOutcome: null, startedAt: pending.startedAt, endedAt: null, durationMs: null });
   }
@@ -475,11 +488,46 @@ export class GatewayControllerListener extends EventEmitter {
     return { available: true, maxEntries: Math.floor(this.activityLimit), operations: this.activity.map((entry) => ({ ...entry })) };
   }
 
-  dispatchCodex(gatewayId, method, params = {}) {
+  // Identity by record instance, not a reusable gateway name. Never send a
+  // session proof to a replacement pairing (even with the same public key).
+  nativePairings = new WeakMap();
+  nativePairingId(gatewayId) {
+    const record = this.gatewayRecords.get(gatewayId);
+    if (!record) throw new Error('codex_pairing_missing');
+    if (!this.nativePairings.has(record)) this.nativePairings.set(record, crypto.randomUUID());
+    return this.nativePairings.get(record);
+  }
+
+  // Bind the Core-derived caller to this durable trust generation. A new
+  // approval gets a fresh epoch, even when it reuses the same public key.
+  processOutputScope(gatewayId, operationId, caller) {
+    const record = this.gatewayRecords.get(gatewayId);
+    const connection = this.liveGateway(gatewayId);
+    if (!record || connection?.gatewayMetadata?.processOutput !== 1 || !/^shell-[a-f0-9]{24}$/.test(operationId)
+      || typeof caller !== 'string' || !/^[a-f0-9]{64}$/.test(caller)) return null;
+    return crypto.createHmac('sha256', this.pairingIdentity.privateKey).update(JSON.stringify([
+      'process-output-v1', gatewayId, record.controllerId, record.publicKey || record.secret,
+      record.outputEpoch || null, operationId, caller,
+    ])).digest('hex');
+  }
+
+  async readProcessOutput({ targetId, operationId, outputCaller, stream, offsetBytes, maxBytes }) {
+    const outputScope = this.processOutputScope(targetId, operationId, outputCaller);
+    if (!outputScope) throw new Error('output_unavailable');
+    const connection = this.liveGateway(targetId);
+    const { response } = await connection.dispatch('process.output', { operationId, outputScope, stream, offsetBytes, maxBytes }, 5000);
+    if (connection !== this.liveGateway(targetId) || this.processOutputScope(targetId, operationId, outputCaller) !== outputScope
+      || !response?.ok || response.result?.operationId !== operationId) throw new Error('output_unavailable');
+    return response.result;
+  }
+
+  dispatchCodex(gatewayId, method, params = {}, readProtocol) {
     if (!isPrivateProcessMethod(method)) throw new Error('codex_method_invalid');
     const connection = this.liveGateway(gatewayId);
-    if (!connection) throw new Error('gateway_not_connected');
-    return connection.dispatch(method, params);
+    if (!connection) throw Object.assign(new Error('gateway_not_connected'), { code: 'gateway_not_connected' });
+    if (params.readProof != null && (typeof params.readProof !== 'string' || !method.endsWith('.read')
+      || !params.readProof.startsWith(`${this.nativePairingId(gatewayId)}.`))) throw new Error('codex_pairing_invalid');
+    return connection.dispatch(method, params, params.readProof ? 3000 : 0, readProtocol);
   }
 
   async dispatchDesktop(gatewayId, params) {
@@ -510,6 +558,57 @@ export class GatewayControllerListener extends EventEmitter {
     const connection = this.liveGateway(gatewayId);
     if (!connection) return Promise.reject(Object.assign(new Error('gateway_not_connected'), { code: 'gateway_not_connected', operationState: 'not-started' }));
     return connection.dispatch('filesystem.execute', params);
+  }
+
+  async dispatchWithRecovery(gatewayId, method, params, timeoutMs = 7_000) {
+    const connection = this.liveGateway(gatewayId);
+    if (!connection) throw Object.assign(new Error('gateway_not_connected'), { code: 'gateway_not_connected', operationState: 'not-started' });
+    const executionBudget = method === 'process.exec' ? (Number(params.timeoutMs) || 30_000) : 30_000;
+    try { return await connection.dispatch(method, params, Math.min(2_147_483_647, Math.max(0, executionBudget) + timeoutMs)); }
+    catch (error) {
+      if (error?.code !== 'gateway_disconnected' || !params.operationId) throw error;
+    }
+
+    const unknown = () => Object.assign(new Error('outcome_unknown'), { code: 'outcome_unknown', retryable: false });
+    const deadline = Date.now() + timeoutMs;
+    if (!this.liveGateway(gatewayId) && !this.closing) {
+      await new Promise((resolve) => {
+        const complete = () => {
+          clearTimeout(timer);
+          this.off('gatewayAuthenticated', connected);
+          this.off('close', complete);
+          resolve();
+        };
+        const connected = (event) => { if (event.gatewayId === gatewayId) complete(); };
+        const timer = setTimeout(complete, timeoutMs);
+        this.on('gatewayAuthenticated', connected);
+        this.once('close', complete);
+      });
+    }
+    const active = this.liveGateway(gatewayId);
+    const remaining = deadline - Date.now();
+    if (!active || this.closing || remaining <= 0) throw unknown();
+    try {
+      const result = await this.recoverOperation(gatewayId, method, params, remaining);
+      if (result?.response?.ok !== true || result.response.result?.operationId !== params.operationId || result.response.result?.replay !== true) throw unknown();
+      return result;
+    } catch { throw unknown(); }
+  }
+
+  recoverOperation(gatewayId, method, params = {}, timeoutMs = 7_000) {
+    if (!['process.exec', 'filesystem.execute'].includes(method) || typeof params.operationId !== 'string' || !params.operationId) {
+      return Promise.reject(Object.assign(new Error('invalid_operation_recovery'), { code: 'invalid_operation_recovery' }));
+    }
+    return this.lookupOperationReceipt(gatewayId, params.operationId, requestDigestFromParams(params, method), timeoutMs);
+  }
+
+  lookupOperationReceipt(gatewayId, operationId, requestDigest, timeoutMs = 7_000) {
+    if (typeof operationId !== 'string' || !operationId || typeof requestDigest !== 'string' || !/^[a-f0-9]{64}$/.test(requestDigest)) {
+      return Promise.reject(Object.assign(new Error('invalid_operation_recovery'), { code: 'invalid_operation_recovery' }));
+    }
+    const connection = this.liveGateway(gatewayId);
+    if (!connection) return Promise.reject(Object.assign(new Error('gateway_not_connected'), { code: 'gateway_not_connected' }));
+    return connection.dispatch('operation.recover', { operationId, requestDigest }, timeoutMs);
   }
 
   dispatchCancel(gatewayId, operationId) {
