@@ -44,6 +44,24 @@ function New-ProtectedPackageDirectory([string]$Path) {
     if (($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]::FullControl) -ne [Security.AccessControl.FileSystemRights]::FullControl) { throw "Incomplete package ACL: $Path" }
   }
 }
+# Only the gateway's fixed two-level encrypted spool is valid below state.
+# Check every ancestor before enumerating; never follow links or repair ACLs.
+function Assert-OutputSpool($Root) {
+  if ($Root.Name -cne 'process-output-v1') { throw "Unexpected data directory: $($Root.FullName)" }
+  $null = Get-PackageAcl $Root.FullName $true
+  foreach ($entry in Get-ChildItem -LiteralPath $Root.FullName -Force) {
+    if (-not $entry.PSIsContainer -and $entry.Name -ceq 'key') {
+      $null = Get-PackageAcl $entry.FullName $false
+      continue
+    }
+    if (-not $entry.PSIsContainer -or $entry.Name -cnotmatch '^[0-9a-f]{64}\z') { throw 'Unexpected output capture entry' }
+    $null = Get-PackageAcl $entry.FullName $true
+    foreach ($block in Get-ChildItem -LiteralPath $entry.FullName -Force) {
+      if ($block.PSIsContainer -or $block.Name -cnotmatch '^(meta|(stdout|stderr)-[0-9]+)(\.tmp)?\z') { throw 'Unexpected output block' }
+      $null = Get-PackageAcl $block.FullName $false
+    }
+  }
+}
 function Initialize-PackageLayout {
   if (-not $env:LOCALAPPDATA -or -not [IO.Path]::IsPathRooted($env:LOCALAPPDATA)) { throw 'LOCALAPPDATA must be an absolute directory.' }
   $script:Base = Join-Path ([IO.Path]::GetFullPath($env:LOCALAPPDATA)) 'NodeGoblin'
@@ -58,6 +76,7 @@ function Initialize-PackageLayout {
       $null = Get-PackageAcl $dir $true
       foreach ($file in Get-ChildItem -LiteralPath $dir -Force) {
         Assert-PlainPath $file.FullName
+        if ($file.PSIsContainer -and $name -eq 'state') { Assert-OutputSpool $file; continue }
         if ($file.PSIsContainer) { throw "Unexpected data directory: $($file.FullName)" }
         $null = Get-PackageAcl $file.FullName $false
       }

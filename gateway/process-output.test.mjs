@@ -106,3 +106,31 @@ test('controller permits missing-terminal retrieval only for original operation,
   assert.equal(reads, 1);
   assert.equal(dispatches, 1);
 });
+
+test('controller redacts overlapping credentials across block and page boundaries without expanding or exposing context', async t => {
+  const { maskOutputPage } = await import('../server/index.mjs');
+  const { store, retention } = fixture(t);
+  const prefix = 'p'.repeat(65530);
+  retention.append('stdout', prefix + 'xxxxab🌵cdef/path');
+  retention.finish({ stopReason: null, unknownTail: false });
+  const read = offsetBytes => maskOutputPage({ ...store.read('host', { ...query, offsetBytes, maxBytes: 4 }, true), operationId }, ['x', 'ab🌵cdef']);
+  let result = '';
+  for (let offset = prefix.length; offset !== null;) {
+    const page = read(offset);
+    assert.equal(page.operationId, operationId);
+    assert.ok(!('before' in page) && !('after' in page));
+    assert.ok(Buffer.byteLength(page.text) <= 4);
+    result += page.text;
+    offset = page.nextOffsetBytes;
+  }
+  assert.equal(result, '*'.repeat(14) + '/path');
+  assert.equal(read(prefix.length + 6).text, '****');
+});
+
+test('gateway credential is redacted before spool and preview, not injected into the environment', async t => {
+  const { store, retention } = fixture(t);
+  const result = await runProcess({ executable: process.execPath, args: ['-e', `process.stdout.write('disposable-');setTimeout(()=>process.stdout.write('pair'),20)`] },
+    { retention, redactCredential: 'disposable-pair' });
+  assert.equal(result.stdout, '[redacted]');
+  assert.equal(store.read('host', query).text, '[redacted]');
+});

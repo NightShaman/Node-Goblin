@@ -44,7 +44,7 @@ function processEnvironment(ordinary, protectedValues) {
   return Object.fromEntries(entries.values());
 }
 
-export function runProcess(request, { protectedEnv = null, retention = null, emitEvent, signal, now = () => Date.now() } = {}) {
+export function runProcess(request, { protectedEnv = null, redactCredential, retention = null, emitEvent, signal, now = () => Date.now() } = {}) {
   const startHr = process.hrtime.bigint();
   const startedAt = new Date().toISOString();
   const cwd = request.cwd ? String(request.cwd) : process.cwd();
@@ -79,7 +79,7 @@ export function runProcess(request, { protectedEnv = null, retention = null, emi
   let captured = 0, preview = 0, previewFull = false;
   const limit = retention ? Math.min(OUTPUT_LIMIT, request.maxOutputBytes == null ? OUTPUT_LIMIT : maxOutputBytes) : maxOutputBytes;
   const previewLimit = retention ? Math.min(DEFAULT_MAX_OUTPUT_BYTES, limit) : limit;
-  const secretValues = [...new Set(Object.values(secretEnv || {}).filter(Boolean))].sort((a, b) => b.length - a.length);
+  const secretValues = [...new Set([...Object.values(secretEnv || {}), redactCredential].filter(Boolean))].sort((a, b) => b.length - a.length);
   const pending = { stdout: '', stderr: '' };
   const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
 

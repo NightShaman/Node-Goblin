@@ -96,6 +96,14 @@ test('native Windows install/update/uninstall preserve data, reject unsafe input
     fs.writeFileSync(path.join(state, 'node-identity.json'), 'retained identity fixture');
     fs.writeFileSync(path.join(state, 'operations.json'), 'retained journal fixture');
     const data = [config, ...fs.readdirSync(state).map(name => path.join(state, name))];
+    const spool = path.join(state, 'process-output-v1', 'a'.repeat(64));
+    fs.mkdirSync(spool, { recursive: true });
+    fs.writeFileSync(path.join(spool, 'stdout-0'), 'encrypted fixture');
+    data.push(path.join(spool, 'stdout-0'));
+    ok(spawnSync(powershell, [...psArgs, '-File', launcher, 'configure', '-Controller', 'tls://127.0.0.1:7443', '-GatewayId', 'packaging-test'], { env: f.env, encoding: 'utf8', timeout: 15_000 }));
+    fs.mkdirSync(path.join(spool, 'unexpected'));
+    rejected(run(f.env, 'update.ps1', '-Source', f.source), /Unexpected output block/);
+    fs.rmdirSync(path.join(spool, 'unexpected'));
     const snapshots = data.map(file => fs.readFileSync(file));
     const acl = file => execFileSync(powershell, [...psArgs, '-Command', `[IO.File]::GetAccessControl(${quoted(file)}).Sddl`], { encoding: 'utf8' }).trim();
     const acls = data.map(acl);

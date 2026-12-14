@@ -100,7 +100,11 @@ if ($EnableDesktop -and $Command -ne 'run') { throw '-EnableDesktop applies only
 if ($Command -eq 'help') { Show-Help; return }
 Initialize-ProtectedPaths
 foreach ($entry in (Get-ChildItem -LiteralPath $script:StateDir -Force)) {
-  if ($entry.PSIsContainer) { throw 'Unexpected directory in Windows gateway state.' }
+  if ($entry.PSIsContainer) {
+    . (Join-Path $PSScriptRoot 'package-common.ps1')
+    Assert-OutputSpool $entry
+    continue
+  }
   Protect-Path $entry.FullName $false
 }
 switch ($Command) {

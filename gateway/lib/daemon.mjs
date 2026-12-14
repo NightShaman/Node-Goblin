@@ -102,6 +102,7 @@ export class GatewayDaemon {
       this.sendProtocolError(message.id ?? null, 'gateway_stopping', {}, send);
       return;
     }
+    const redactCredential = this.secureTransportContext?.redactCredential;
     const outputOwner = [this.secureTransportContext?.gatewayId, this.secureTransportContext?.outputOwner];
     if (method === 'process.output' || params.outputScope != null) {
       const gatewayId = this.secureTransportContext?.gatewayId;
@@ -110,7 +111,7 @@ export class GatewayDaemon {
         || !/^shell-[0-9a-f]{24}$/.test(params.operationId) || !/^[a-f0-9]{64}$/.test(params.outputScope)) throw new Error('output_invalid');
       if (method === 'process.output') {
         if (Object.keys(params).some(key => !['operationId', 'outputScope', 'stream', 'offsetBytes', 'maxBytes'].includes(key))) throw new Error('output_invalid');
-        const receipt = this.processOutput.read(outputOwner, params);
+        const receipt = this.processOutput.read(outputOwner, params, true);
         send({ type: 'response', requestId: message.id, ok: true, result: { ...receipt, operationId: params.operationId } });
         return;
       }
@@ -217,7 +218,7 @@ export class GatewayDaemon {
         operation: () => method === 'process.exec'
           ? runProcess(safeParams, {
             retention: safeParams.outputScope ? this.processOutput.begin(outputOwner, operationId, safeParams.outputScope) : null,
-            protectedEnv: protectedValues, signal: controller.signal, now: this.now, emitEvent: (event) => {
+            redactCredential, protectedEnv: protectedValues, signal: controller.signal, now: this.now, emitEvent: (event) => {
             if (event.type === 'process.terminal') terminalEvent = event;
             else send({ ...event, operationId });
           } })

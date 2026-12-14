@@ -158,6 +158,37 @@ async function gatewayRecords(settings, secrets) {
   }))).filter(Boolean);
 }
 
+// Apply controller-only credentials without sending them to another host.
+// Mask bytes rather than expanding a replacement after page offsets are set.
+export function maskOutputPage(page, secretValues) {
+  const { before, after, text, operationId, stream, status, reason, stopReason,
+    stdoutBytes, stderrBytes, offsetBytes, nextOffsetBytes, expiresAt, unknownTail } = page;
+  if (status === 'expired' || status === 'unavailable') return { operationId, status, reason: redact(reason, secretValues) };
+  const left = Buffer.from(before, 'base64'), right = Buffer.from(after, 'base64');
+  const body = Buffer.from(text), size = stream === 'stdout' ? stdoutBytes : stderrBytes;
+  if (left.length !== Math.min(offsetBytes, 16384) || right.length !== Math.min(size - offsetBytes - body.length, 16384)) {
+    throw new Error('output_unavailable');
+  }
+  const window = Buffer.concat([left, body, right]);
+  for (const secret of secretValues) {
+    if (!secret) continue;
+    // For credentials longer than the overlap, mask all constituent
+    // segments independently. Never split a scalar between segments.
+    for (let start = 0; start < secret.length;) {
+      let end = secret.length - start > 5460 ? start + 4096 : secret.length;
+      if (end < secret.length && /[\uD800-\uDBFF]/.test(secret[end - 1])) end--;
+      const needle = Buffer.from(secret.slice(start, end));
+      for (let i = window.indexOf(needle); i !== -1; i = window.indexOf(needle, i + 1)) {
+        const lo = Math.max(0, i - left.length), hi = Math.min(body.length, i + needle.length - left.length);
+        if (lo < hi) body.fill(42, lo, hi);
+      }
+      start = end;
+    }
+  }
+  return { operationId, stream, status, reason: redact(reason, secretValues), stopReason: redact(stopReason, secretValues),
+    stdoutBytes, stderrBytes, offsetBytes, nextOffsetBytes, expiresAt, unknownTail, text: body.toString() };
+}
+
 function redact(value, secretValues) {
   if (typeof value === 'string') return secretValues.reduce((result, secret) => secret ? result.split(secret).join('[redacted]') : result, value);
   if (Array.isArray(value)) return value.map((entry) => redact(entry, secretValues));
@@ -869,7 +900,7 @@ export async function createControllerService({ settings, secrets, listenerFacto
     processOutputScope: (...args) => listener?.processOutputScope?.(...args),
     async readProcessOutput(request) {
       if (!listening) throw new Error('output_unavailable');
-      return redact(await listener.readProcessOutput(request), [...secretValues]);
+      return maskOutputPage(await listener.readProcessOutput(request), [...secretValues]);
     },
     async dispatchProcessExec(gatewayId, params, outputCaller) {
       if (params.outputScope && listener?.processOutputScope?.(gatewayId, params.operationId, outputCaller) !== params.outputScope)

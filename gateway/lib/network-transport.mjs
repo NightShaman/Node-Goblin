@@ -288,6 +288,9 @@ export class OutboundGatewayTransport extends EventEmitter {
             nativeTransport: this.nativeTransport,
             nativePairingId: typeof message.nativePairingId === 'string' && /^[a-f0-9-]{36}$/.test(message.nativePairingId)
               ? message.nativePairingId : null } : null;
+        if (this.daemon.secureTransportContext && this.trust?.secret) {
+          Object.defineProperty(this.daemon.secureTransportContext, 'redactCredential', { value: this.trust.secret });
+        }
         this.daemon.output = this.applicationOutput;
         this.attempt = 0;
         this.emit('authenticated');

@@ -130,26 +130,38 @@ export class ProcessOutput {
     };
   }
 
-  read(gatewayId, { operationId, outputScope, stream, offsetBytes, maxBytes = PAGE }) {
+  read(gatewayId, { operationId, outputScope, stream, offsetBytes, maxBytes = PAGE }, privateWindow = false) {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 4 || maxBytes > PAGE || !streams.includes(stream) || !Number.isSafeInteger(offsetBytes) || offsetBytes < 0) return unavailable('invalid_page');
     const name = nameFor(gatewayId, operationId, outputScope);
     try {
       const meta = this.meta(name);
       if (this.now() >= meta.expiresAt) return { status: 'expired' };
       if (offsetBytes > meta[`${stream}Bytes`]) return unavailable('invalid_page');
-      let skip = offsetBytes, text = '';
+      // Private controller-only lookaround. Byte slices can start in the
+      // middle of a scalar; decode only the requested, aligned page.
+      const pad = privateWindow ? PAGE : 0;
+      const first = Math.max(0, offsetBytes - pad), last = offsetBytes + maxBytes + pad + 1; // inspect first excluded byte for UTF-8 alignment
+      const slices = [];
+      let position = 0;
       for (const [i, size] of meta[stream].entries()) {
-        if (skip >= size) { skip -= size; continue; }
-        const bytes = this.load(name, `${stream}-${i}`, this.blockKey(outputScope));
-        if (bytes.length !== size || (bytes[skip] & 192) === 128) return unavailable('invalid_page');
-        text += bytes.subarray(skip).toString();
-        skip = 0;
-        if (Buffer.byteLength(text) >= maxBytes) break;
+        if (position >= last) break;
+        if (position + size > first) {
+          const bytes = this.load(name, `${stream}-${i}`, this.blockKey(outputScope));
+          if (bytes.length !== size) return unavailable('invalid_page');
+          slices.push(bytes.subarray(Math.max(0, first - position), last - position));
+        }
+        position += size;
       }
-      text = truncateUtf8(text, maxBytes);
-      const end = offsetBytes + Buffer.byteLength(text);
+      const window = Buffer.concat(slices), start = offsetBytes - first;
+      if ((window[start] & 192) === 128) return unavailable('invalid_page');
+      let stop = Math.min(start + maxBytes, window.length);
+      while ((window[stop] & 192) === 128) stop--;
+      const text = window.toString('utf8', start, stop);
+      const end = first + stop;
+      const context = privateWindow ? { before: window.toString('base64', 0, start),
+        after: window.toString('base64', stop, stop + pad) } : {};
       const { stdout, stderr, ...receipt } = meta;
-      return { ...receipt, stream, offsetBytes, text, nextOffsetBytes: end < meta[`${stream}Bytes`] ? end : null };
+      return { ...receipt, ...context, stream, offsetBytes, text, nextOffsetBytes: end < meta[`${stream}Bytes`] ? end : null };
     } catch { return unavailable(); }
   }
 }
