@@ -194,6 +194,15 @@ test('Core settings and registry -> installed child mod -> authenticated TLS gat
     resources.hosts.push(...hosts);
     assert.equal(hosts.length, 1); assert.equal(hosts[0].status, 'loaded', hosts[0].error);
     assert.ok(hosts[0].host.child.connected); assert.notEqual(hosts[0].host.child.pid, process.pid);
+    const host = hosts[0].host;
+    assert.equal(host.hasAgentDeletedHandler, true);
+    const beforeDeletion = structuredClone(modStore.settings);
+    for (const ownerModId of [null, 'other-mod']) {
+      const event = { eventId: crypto.randomUUID(), agentId: 'gateway-1', ownerModId, deletedAt: new Date().toISOString() };
+      for (let i = 0; i < 2; i++) assert.deepEqual(await host.invoke('agent-deleted', event), { ok: true });
+      await assert.rejects(host.invoke('agent-deleted', { ...event, agentId: ' gateway-1' }));
+    }
+    assert.deepEqual(modStore.settings, beforeDeletion);
     const provider = registry.get('node-goblin'); assert.ok(provider);
     const controllerRoute = hosts[0].routes.find(route => route.method === 'GET' && route.path === '/controller');
     assert.ok(controllerRoute);
@@ -355,4 +364,18 @@ test('Core settings and registry -> installed child mod -> authenticated TLS gat
     const publicOperations = await operationsRoute.handler({ query: {} });
     noSecrets([initial, lateOld, lateOldFs, lateOldDisabled, lateNewDisabled, oldFsDisabled, newFsDisabled, runtime.status(), telemetry.status(), logs, publicGateway, publicOperations, [...modStore.settings], await fs.readFile(journalPath, 'utf8')], privateValues, 'results, activity, status, logs, correlation or gateway journal');
     for (const url of [json.base, proto.base, next.base]) noSecrets([runtime.status(), telemetry.status(), logs], [url], 'status or logs');
+
+    const dirPath = path.join(root, 'traversal');
+    await fs.mkdir(dirPath);
+    await fs.writeFile(path.join(dirPath,'a'), 'miss');
+    await fs.writeFile(path.join(dirPath,'b'), 'hit');
+    const page = (id, cursor) => fsRouter({ target: { kind: 'remote', providerId: 'node-goblin', targetId: 'gateway-1' },
+      operation: { tool: 'files_search', arguments: { dirPath, query: 'hit', maxTraversalEntries: 1, cursor } } },
+      { operationId: id, parentRunId: 'walk-run', toolCallId: id });
+    const firstPage = await page('walk-one');
+    assert.ok(firstPage.hasMore && firstPage.nextCursor, JSON.stringify(firstPage));
+    assert.deepEqual(firstPage.matches, []);
+    const lastPage = await page('walk-two', firstPage.nextCursor);
+    assert.equal(lastPage.hasMore, false);
+    assert.equal(lastPage.matches[0].filePath, 'b');
   });

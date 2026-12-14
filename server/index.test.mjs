@@ -982,3 +982,9 @@ test('pending action cannot approve or reject a replacement challenge for the sa
     assert.equal(writes, 1);
   } finally { await service.close(); }
 });
+
+test('older hosts explicitly report missing lifecycle without claiming registration', async () => {
+  const messages = [];
+  await readyHarness({ controllerService: {}, logger: { warn: message => messages.push(message) } });
+  assert.match(messages.join(' '), /onDeleted unavailable; lifecycle not registered/);
+});

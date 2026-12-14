@@ -794,7 +794,23 @@ export async function createControllerService({ settings, secrets, listenerFacto
   });
 }
 
-export async function activate({ api, settings, secrets, logger, processExecution, controllerService, listenerFactory, tools } = {}) {
+// Core owns assignments. Gateways, pairing credentials and operation evidence
+// are shared, not agent-keyed state. Replay (including historical events) is a no-op.
+function acknowledgeDeletedIdentity(event) {
+  const { eventId, agentId, ownerModId, deletedAt } = event ?? {};
+  if (typeof eventId !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(eventId)
+    || typeof agentId !== 'string' || !/^[a-zA-Z0-9._-]{1,96}$/.test(agentId) || ['.', '..'].includes(agentId)
+    || (ownerModId !== null && (typeof ownerModId !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(ownerModId)))
+    || typeof deletedAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(deletedAt)
+    || !Number.isFinite(Date.parse(deletedAt)) || new Date(deletedAt).toISOString() !== deletedAt.replace(/(T..:..:..)Z$/, '$1.000Z')) {
+    throw new Error('agent_deletion_event_invalid');
+  }
+  return { ok: true };
+}
+
+export async function activate({ agents, api, settings, secrets, logger, processExecution, controllerService, listenerFactory, tools } = {}) {
+  if (typeof agents?.onDeleted === 'function') agents.onDeleted(acknowledgeDeletedIdentity);
+  else logger?.warn?.('Node Goblin: agents.onDeleted unavailable; lifecycle not registered');
   const service = controllerService ?? await createControllerService({ settings, secrets, listenerFactory, logger });
   try { await service.ready?.(); }
   catch (error) {

@@ -170,7 +170,7 @@ export class GatewayDaemon {
             if (event.type === 'process.terminal') terminalEvent = event;
             else send({ ...event, operationId });
           } })
-          : runFilesystem(safeParams, { signal: controller.signal, now: this.now }),
+          : runFilesystem(safeParams, { transport: this.secureTransportContext?.connectionId, operationId, requestId: message.id, signal: controller.signal, now: this.now }),
       });
       const outcome = boundCompletedOutcome(rawOutcome, { operationId, requestId: message.id ?? null });
       this.journal.put(operationId, requestDigest, outcome, this.now());

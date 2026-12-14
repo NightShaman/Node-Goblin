@@ -1,5 +1,6 @@
 import { MAX_FRAME_BYTES } from './output-frame.mjs';
-import { createReadStream, promises as fs } from 'node:fs';
+import { promises as fs } from 'node:fs';
+import { StringDecoder } from 'node:string_decoder';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
@@ -180,31 +181,162 @@ function preview(text, hit, width) {
 
 // One hit per logical line. Retain only overlap and preview context, even for
 // newline-free files. Hold a trailing CR until the following chunk or EOF.
-async function* searchLines(filePath, query, signal) {
-  let tail = '', line = 1, emitted = false;
-  const stream = createReadStream(filePath, { encoding: 'utf8', signal });
+async function* searchLines(handle, query, signal, resume) {
+  let offset = resume?.offset ?? 0, line = resume?.line ?? 1;
+  let tail = '', emitted = false, consumed = offset;
+  const decoder = new StringDecoder('utf8');
+  const stream = handle.createReadStream({ start: offset, autoClose: false, signal });
   for await (const chunk of stream) {
     signal?.throwIfAborted();
-    const parts = chunk.split('\n');
-    for (const [i, part] of parts.entries()) {
-      const complete = i < parts.length - 1;
+    for (let start = 0; start < chunk.length;) {
+      const newline = chunk.indexOf(10, start);
+      const complete = newline !== -1;
+      const end = complete ? newline : chunk.length;
+      const part = decoder.write(chunk.subarray(start, end)) + (complete ? decoder.end() : '');
+      consumed += end - start + Number(complete);
+      start = end + 1;
       if (!emitted) {
         tail += part;
         const text = tail.endsWith('\r') ? tail.slice(0, -1) : tail;
         const hit = text.indexOf(query);
         if (hit >= 0 && (complete || text.length - hit >= query.length + PREVIEW)) {
-          yield { line, text: preview(text, hit, query.length) };
+          yield { offset, line, text: preview(text, hit, query.length) };
           emitted = true;
         } else if (hit < 0) tail = tail.slice(-(query.length + PREVIEW));
       }
-      if (complete) { line++; emitted = false; tail = ''; }
+      if (complete) { offset = consumed; line++; emitted = false; tail = ''; }
     }
   }
+  tail += decoder.end();
   const hit = tail.indexOf(query);
-  if (!emitted && hit >= 0) yield { line, text: preview(tail, hit, query.length) };
+  if (!emitted && hit >= 0) yield { offset, line, text: preview(tail, hit, query.length) };
 }
 
-export async function runFilesystem(params = {}, { signal, now = () => Date.now() } = {}) {
+// A position points at the first *unreturned* item. Only indices, an optional
+// raw line boundary and a revision digest cross the wire. No client paths or
+// persistent handles. Restart invalidates positions instead of restarting work.
+const cursorKey = crypto.randomBytes(32);
+const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('base64url');
+const sign = (scope, body) => crypto.createHmac('sha256', cursorKey).update(scope + '.' + body).digest('base64url');
+function unpack(scope, cursor) {
+  if (cursor == null) return null;
+  if (typeof cursor !== 'string' || cursor.length > MAX_FRAME_BYTES) throw new Error('traversal_cursor_invalid');
+  const [body, mac, ...extra] = cursor.split('.');
+  if (extra.length || !body || sign(scope, body) !== mac) throw new Error('traversal_cursor_invalid');
+  return JSON.parse(Buffer.from(body, 'base64url'));
+}
+const stale = () => new Error('traversal_cursor_stale');
+async function revision(file, follow = false) {
+  const s = typeof file === 'string' ? await (follow ? fs.stat : fs.lstat)(file, { bigint: true }) : await file.stat({ bigint: true });
+  if (typeof file === 'string' && !follow && s.isSymbolicLink()) throw stale();
+  return [s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs,s.mode].join(':');
+}
+
+async function traversal(params, a, { signal, transport, requestId, operationId }) {
+  const { tool } = params;
+  const root = path.resolve(String(a.dirPath));
+  const find = tool === 'files_find';
+  const query = String(a.query || '');
+  if (!find && !query) throw new Error('query_required');
+  const pattern = String(a.pattern || '*');
+  const matcher = find && globRegex(pattern);
+  const depth = bound(a.maxDepth, 8);
+  const visits = bound(a.maxTraversalEntries, traversalBudget());
+  const limit = find ? bound(a.maxEntries, 500) : bound(a.maxMatches, 200);
+  const scope = digest([transport, params.parentRunId, a.traversalScope, a.workspaceRoot, root, tool, find ? pattern : query, depth]);
+  let pending = unpack(scope, a.cursor);
+  const rows = [], meta = { warnings: [] }, flags = {};
+  const result = { tool, ok: true, dirPath: root, ...(find ? { pattern, paths: rows } : { query, matches: rows }), error: null, artifacts: null };
+  // Reserve both envelope IDs, result metadata, warning flags and cursor.
+  const capacity = MAX_FRAME_BYTES - Buffer.byteLength(JSON.stringify([requestId,operationId,result])) - 2048;
+  let bytes = 0, visited = 0, nextCursor = null;
+  function pause(position) {
+    const body = Buffer.from(JSON.stringify(position)).toString('base64url');
+    nextCursor = `${body}.${sign(scope, body)}`;
+    if (bytes + nextCursor.length > capacity) throw new Error('output_frame_too_large');
+  }
+  function collect(row, position) {
+    const cost = Buffer.byteLength(JSON.stringify(row)) + 1;
+    if (rows.length >= limit) flags.resultLimitReached = true;
+    else if (bytes + cost > capacity - 512) flags.frameLimitReached = true;
+    else { rows.push(row); bytes += cost; return; }
+    if (!rows.length) throw new Error('output_frame_too_large');
+    pause(position);
+  }
+  function warn(message) {
+    const cost = Buffer.byteLength(JSON.stringify(message)) + 1;
+    if (bytes + cost > capacity - 512) { meta.warningsOmitted = true; return; }
+    meta.warnings.push(message); bytes += cost;
+  }
+  async function visit(dir, indices, parentStamp) {
+    signal?.throwIfAborted();
+    const level = indices.length;
+    let children, stamp;
+    try {
+      stamp = await revision(dir, !level);
+      children = (await fs.readdir(dir, { withFileTypes:true }))
+        .filter(e => !e.name.startsWith('.') && e.name !== 'node_modules')
+        .sort((a,b) => a.name.localeCompare(b.name) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    } catch (error) {
+      if (pending || error.message === 'traversal_cursor_stale') throw stale();
+      if (!level) throw error;
+      warn(`unreadable_directory:${path.relative(root, dir)}:${error.code || 'error'}`); return;
+    }
+    const chain = digest([parentStamp, stamp]);
+    const start = pending?.indices[level] ?? 0;
+    if (pending && start >= children.length) throw stale();
+    for (let i = start; i < children.length && !nextCursor; i++) {
+      signal?.throwIfAborted();
+      const item = children[i], file = path.join(dir,item.name), relative = path.relative(root,file);
+      const index = [...indices,i];
+      const branch = digest([chain,item.name]);
+      const descend = item.isDirectory() && level < depth;
+      if (pending && pending.indices.length > index.length) {
+        if (!descend) throw stale();
+        await visit(file,index,branch);
+        continue;
+      }
+      const resume = pending;
+      const position = { indices:index, stamp:branch };
+      if (resume && resume.stamp !== branch) throw stale();
+      pending = null;
+      if (visited >= visits) { meta.entryBudgetExhausted = true; pause(position); break; }
+      visited++;
+      if (find && matcher.test(relative.split(path.sep).join('/'))) collect(relative,position);
+      if (nextCursor) break;
+      if (descend) await visit(file,index,branch);
+      else if (item.isDirectory()) {
+        try { if ((await fs.readdir(file)).some(n => !n.startsWith('.') && n !== 'node_modules')) meta.depthTruncated = true; }
+        catch (error) { warn(`unreadable_directory:${relative}:${error.code || 'error'}`); }
+      } else if (!find && item.isFile()) {
+        let handle;
+        try {
+          const version = await revision(file);
+          if (resume?.version && resume.version !== version) throw stale();
+          handle = await fs.open(file,'r');
+          if (await revision(handle) !== version) throw stale();
+          for await (const hit of searchLines(handle, query, signal, resume)) {
+            collect({ filePath:relative, line:hit.line, text:hit.text }, { ...position, version, offset:hit.offset, line:hit.line });
+            if (nextCursor) break;
+          }
+          if (await revision(file) !== version) throw stale();
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (error.message === 'output_frame_too_large') throw error;
+          if (resume?.version || error.message === 'traversal_cursor_stale') throw stale();
+          warn(`unreadable_file:${relative}:${error.code || 'error'}`);
+        } finally { await handle?.close(); }
+      }
+    }
+    if (await revision(dir, !level) !== stamp) throw stale();
+    signal?.throwIfAborted();
+  }
+  await visit(root, [], null);
+  if (meta.warningsOmitted) meta.warnings.push('additional warnings omitted at frame limit');
+  return { ...result, ...traversalMeta(meta, flags), nextCursor, hasMore: !!nextCursor };
+}
+
+export async function runFilesystem(params = {}, { signal, transport, requestId, operationId, now = () => Date.now() } = {}) {
   const started = now();
   const tool = String(params.tool || '');
   const a = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? params.arguments : {};
@@ -218,36 +350,12 @@ export async function runFilesystem(params = {}, { signal, now = () => Date.now(
         ...await readRange(filePath, a, signal), error: null, warnings: [], artifacts: null };
     } else if (tool === 'files_inspect') {
       const target = path.resolve(String(a.path)); try { const stat = await fs.lstat(target); result = { tool, ok: true, path: target, exists: true, type: stat.isDirectory() ? 'directory' : stat.isFile() ? 'file' : stat.isSymbolicLink() ? 'symlink' : 'other', size: stat.size, modifiedAt: stat.mtime.toISOString(), symlinkTarget: stat.isSymbolicLink() ? await fs.readlink(target) : null, error: null, artifacts: null }; } catch (error) { if (error.code !== 'ENOENT') throw error; result = { tool, ok: true, path: target, exists: false, type: null, size: null, modifiedAt: null, symlinkTarget: null, error: null, artifacts: null }; }
-    } else if (tool === 'files_list' || tool === 'files_find' || tool === 'files_search') {
+    } else if (tool === 'files_list') {
       const root = path.resolve(String(a.dirPath));
-      const listing = await walk(root, { maxDepth: bound(a.maxDepth, tool === 'files_list' ? 4 : 8), maxEntries: tool === 'files_list' ? bound(a.maxEntries, 500) : bound(a.maxTraversalEntries, traversalBudget()), signal });
-      if (tool === 'files_list') result = { tool, ok: true, dirPath: root, entries: listing.entries, ...traversalMeta(listing), error: null, artifacts: null };
-      else if (tool === 'files_find') {
-        const pattern = String(a.pattern || '*'); const paths = listing.entries.map(e => e.path).filter(p => globRegex(pattern).test(path.sep === '\\' ? p.replaceAll('\\', '/') : p));
-        const limit = bound(a.maxEntries, 500); const limited = paths.length > limit;
-        result = { tool, ok: true, dirPath: root, pattern, paths: paths.slice(0, limit), ...traversalMeta(listing, { resultLimitReached: limited }), error: null, artifacts: null };
-      } else {
-        const query = String(a.query || ''); if (!query) throw new Error('query_required');
-        const matches = []; const limit = bound(a.maxMatches, 200); let resultLimitReached = false;
-        let frameLimitReached = false, collected = 0;
-        for (const entry of listing.entries) {
-          signal?.throwIfAborted(); if (entry.type !== 'file') continue;
-          try {
-            for await (const hit of searchLines(path.join(root, entry.path), query, signal)) {
-              if (matches.length >= limit) { resultLimitReached = true; break; }
-              const row = { filePath: entry.path, ...hit };
-              collected += Buffer.byteLength(JSON.stringify(row)) + 1;
-              if (collected > MAX_FRAME_BYTES) { frameLimitReached = true; break; }
-              matches.push(row);
-            }
-          } catch (error) {
-            signal?.throwIfAborted();
-            listing.warnings.push(`unreadable_file:${entry.path}:${error.code || 'error'}`);
-          }
-          if (resultLimitReached || frameLimitReached) break;
-        }
-        result = { tool, ok: true, dirPath: root, query, matches, ...traversalMeta(listing, { resultLimitReached, frameLimitReached }), error: null, artifacts: null };
-      }
+      const listing = await walk(root, { maxDepth: bound(a.maxDepth, 4), maxEntries: bound(a.maxEntries, 500), signal });
+      result = { tool, ok: true, dirPath: root, entries: listing.entries, ...traversalMeta(listing), error: null, artifacts: null };
+    } else if (tool === 'files_find' || tool === 'files_search') {
+      result = await traversal(params, a, { signal, transport, requestId, operationId });
     } else if (tool === 'files_write') {
       const filePath = path.resolve(String(a.filePath));
       const changed = await mutate(filePath, a, false, signal);

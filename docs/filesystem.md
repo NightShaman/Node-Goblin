@@ -60,11 +60,13 @@ Traversal sorts names, skips dot-prefixed entries and `node_modules`, and does n
 
 An empty match set does not prove no matching file exists outside the visited subset. Hidden entries and `node_modules` are intentionally excluded. Use the returned metadata when reporting search results to a user or model.
 
-`files_search` is a case-sensitive literal substring search, not a regular-expression search. It returns one match per matching line and the first 1,000 characters of that line, so a match occurring later in a long line may not be visible in its excerpt.
+### Find/search continuation
 
-Read ranges are byte offsets, not character offsets; a range can split a multibyte character. `contentHash` normally hashes the selected source bytes, while transport-shortened reads recompute it from the delivered content. A transport-shortened read is incomplete and cannot supply a whole-file version hash. See [encoded output limits](protocol.md#encoded-output-and-reconnect-limits).
+When `hasMore` is true pass `nextCursor` as `cursor` with a fresh tool call ID, even if the result array was empty. Repeat the same run, caller, connection, tool, directory, workspace, filter and depth. Bounds on results and visits are per page. Continue until `hasMore: false`; collect warnings and depth omissions from **every** page. Increasing depth starts a different scan. Legacy peers without cursors cannot resume.
 
-The current read/search implementation reads each selected file into memory before applying its returned-content limit. Returned-byte limits are not file-size or total-memory limits. Avoid unbounded or unexpectedly large files in automated workflows and choose conservative scopes.
+A signed position contains sorted directory indices and, for interrupted search results, an exact line start and file revision. It grants no access. Each call reopens and checks the active path and any partly consumed file. Directory membership changes on that path or an altered partial file invalidate continuation. This is a live traversal, not a filesystem snapshot: completed branches aren't rechecked and not-yet-read files are read in their current state. Gateway restart or reconnect invalidates the position. Never silently restart a stale traversal.
+
+`files_search` streams literal, case-sensitive matches, returning one excerpt per matching line around the first hit. Read offsets refer to source bytes; UTF-8 read windows must begin at scalar boundaries. Transport shortening remains distinct from reaching EOF.
 
 ## Errors and cancellation
 
