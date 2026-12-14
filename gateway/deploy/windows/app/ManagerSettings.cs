@@ -126,13 +126,35 @@ namespace NodeGoblin
                 throw new IOException("Could not protect " + path);
         }
 
+        // Match package-common.ps1: only the encrypted output spool may nest.
+        static void CheckOutputSpool(string rootPath)
+        {
+            if (!CheckPath(rootPath, true)) throw new IOException("Missing output spool.");
+            foreach (string capture in Directory.EnumerateFileSystemEntries(rootPath))
+            {
+                string name = Path.GetFileName(capture);
+                if (name == "key") { CheckPath(capture, false); continue; }
+                if (!Regex.IsMatch(name, @"\A[0-9a-f]{64}\z") || !CheckPath(capture, true))
+                    throw new IOException("Unexpected output capture entry.");
+                foreach (string block in Directory.EnumerateFileSystemEntries(capture))
+                {
+                    if (!Regex.IsMatch(Path.GetFileName(block), @"\A(?:meta|(?:stdout|stderr)-[0-9]+)(?:\.tmp)?\z"))
+                        throw new IOException("Unexpected output block.");
+                    CheckPath(block, false);
+                }
+            }
+        }
+
         public void Prepare()
         {
             ProtectDirectory(root);
             ProtectDirectory(Path.GetDirectoryName(config));
             ProtectDirectory(StateDirectory);
             foreach (string entry in Directory.EnumerateFileSystemEntries(StateDirectory))
-                CheckPath(entry, false);
+            {
+                if (Path.GetFileName(entry) == "process-output-v1") CheckOutputSpool(entry);
+                else CheckPath(entry, false);
+            }
             CheckPath(config, false);
             CheckPath(consent, false);
         }

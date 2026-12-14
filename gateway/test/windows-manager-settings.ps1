@@ -38,6 +38,19 @@ try {
     # Create the disposable parent so Prepare can create a private NodeGoblin root.
     [void][IO.Directory]::CreateDirectory($profileRoot)
     $store.Prepare()
+    # Restart with gateway-created state, including an interrupted block write.
+    $spool = Join-Path $store.StateDirectory 'process-output-v1'
+    $capture = Join-Path $spool ('a' * 64)
+    [void][IO.Directory]::CreateDirectory($capture)
+    [IO.File]::WriteAllText((Join-Path $spool 'key'), 'fixture')
+    foreach ($part in 'meta','stdout-0','stderr-1.tmp') {
+        [IO.File]::WriteAllText((Join-Path $capture $part), 'fixture')
+    }
+    $store.Prepare()
+    $unexpected = Join-Path $capture 'unexpected'
+    [void][IO.Directory]::CreateDirectory($unexpected)
+    Assert-Rejected { $store.Prepare() } 'Unexpected output block'
+    [IO.Directory]::Delete($unexpected)
     $config = Join-Path $profileRoot 'NodeGoblin\config\gateway.env'
     [IO.File]::WriteAllText($config, "BURROW_GATEWAY_CONTROLLER_URL=tls://localhost:7443`nBURROW_GATEWAY_ID=legacy`nCUSTOM_KEY=retained`n")
     $identity = Join-Path $store.StateDirectory 'node-identity.json'
