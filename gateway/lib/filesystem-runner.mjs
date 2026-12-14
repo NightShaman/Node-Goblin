@@ -242,7 +242,8 @@ async function traversal(params, a, { signal, transport, requestId, operationId 
   const matcher = find && globRegex(pattern);
   const depth = bound(a.maxDepth, 8);
   const visits = bound(a.maxTraversalEntries, traversalBudget());
-  const limit = find ? bound(a.maxEntries, 500) : bound(a.maxMatches, 200);
+  const requested = find ? bound(a.maxEntries, 500) : bound(a.maxMatches, 200);
+  const limit = Math.min(requested, bound(a.receiptPageSize, requested));
   const scope = digest([transport, params.parentRunId, a.traversalScope, a.workspaceRoot, root, tool, find ? pattern : query, depth]);
   let pending = unpack(scope, a.cursor);
   const rows = [], meta = { warnings: [] }, flags = {};

@@ -378,4 +378,35 @@ test('Core settings and registry -> installed child mod -> authenticated TLS gat
     const lastPage = await page('walk-two', firstPage.nextCursor);
     assert.equal(lastPage.hasMore, false);
     assert.equal(lastPage.matches[0].filePath, 'b');
+
+    // Exercise the model-facing receipt, not just the gateway response. A cursor
+    // must not advance beyond the rows in the compact continuation evidence.
+    const { createNativeToolExecutor } = await coreImport('src/native-tool-executor.mjs');
+    const { compactPromptEvidenceResult } = await coreImport('src/tool-loop-detection.mjs');
+    const { serializeContinuationEvidence } = await coreImport('src/continuation-evidence.mjs');
+    const executeWalk = createNativeToolExecutor({ agentId: 'owner', sessionId: 'fixture', executionRoot: dirPath,
+      executionContext: { processExecutionTarget: { kind: 'remote', providerId: 'node-goblin', targetId: 'gateway-1' },
+        processExecutionController: provider, parentRunId: 'receipt-run' } });
+    const expected = Array.from({length: 43}, (_, i) => `hit-${String(i).padStart(2,'0')}`);
+    for (const name of expected) await fs.writeFile(path.join(dirPath, name), name);
+    for (const tool of ['files_search', 'files_find']) {
+      const seen = [];
+      let cursor;
+      for (let i = 0; i < 50; i++) {
+        const { result } = await executeWalk({ tool, toolCallId: `${tool}-${i}`, query: 'hit-', pattern: 'hit-*', cursor,
+          ...(tool === 'files_find' ? { maxEntries: 500 } : {}) });
+        assert.ok(result.ok, JSON.stringify(result));
+        const render = item => JSON.parse(serializeContinuationEvidence({toolResults:[item], buildPrompt:s=>s}).split('\n\n')[1]);
+        const receipt = render(compactPromptEvidenceResult(result));
+        const rows = item => item.paths ?? item.matches.map(m => m.filePath);
+        assert.deepEqual(rows(render(result)), rows(result));
+        assert.deepEqual(rows(receipt), rows(result));
+        seen.push(...rows(receipt));
+        assert.equal(receipt.hasMore, result.hasMore);
+        if (!receipt.hasMore) break;
+        assert.ok(receipt.nextCursor && receipt.nextCursor !== cursor);
+        cursor = receipt.nextCursor;
+      }
+      assert.deepEqual(seen, expected);
+    }
   });

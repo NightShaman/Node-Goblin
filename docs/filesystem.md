@@ -64,6 +64,8 @@ An empty match set does not prove no matching file exists outside the visited su
 
 When `hasMore` is true pass `nextCursor` as `cursor` with a fresh tool call ID, even if the result array was empty. Repeat the same run, caller, connection, tool, directory, workspace, filter and depth. Bounds on results and visits are per page. Continue until `hasMore: false`; collect warnings and depth omissions from **every** page. Increasing depth starts a different scan. Legacy peers without cursors cannot resume.
 
+Core can request a smaller page via `receiptPageSize` so every path or match location fits its compact receipt. This never raises the requested limit. Search snippets remain bounded, and the provider context budget may still exclude a whole receipt.
+
 A signed position contains sorted directory indices and, for interrupted search results, an exact line start and file revision. It grants no access. Each call reopens and checks the active path and any partly consumed file. Directory membership changes on that path or an altered partial file invalidate continuation. This is a live traversal, not a filesystem snapshot: completed branches aren't rechecked and not-yet-read files are read in their current state. Gateway restart or reconnect invalidates the position. Never silently restart a stale traversal.
 
 `files_search` streams literal, case-sensitive matches, returning one excerpt per matching line around the first hit. Read offsets refer to source bytes; UTF-8 read windows must begin at scalar boundaries. Transport shortening remains distinct from reaching EOF.
