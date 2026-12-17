@@ -1016,3 +1016,50 @@ for (const kind of ['process', 'filesystem']) test(`restored ${kind} correlation
   assert.deepEqual(await controller.lookupRestoredOperation(original), { ...original, state: 'terminal' });
   assert.equal(executions, 1);
 });
+
+
+test('optional observation preserves values, rejection identity and receiver without payload arguments', async () => {
+  const { observer } = await import('./telemetry.mjs');
+  const result = { private: 'callback-only' }, error = new Error('dependency failure');
+  const instrumentedTelemetry = {
+    async observe(phase, fn) {
+      assert.equal(this, instrumentedTelemetry);
+      assert.equal(arguments.length, 2);
+      assert.equal(phase, 'provider');
+      assert.equal(typeof fn, 'function');
+      return await fn();
+    },
+  };
+  for (const telemetry of [undefined, {}, { observe: null }, instrumentedTelemetry]) {
+    const observe = observer(telemetry);
+    let calls = 0;
+    assert.equal(await observe('provider', async () => { calls++; return result; }), result);
+    await assert.rejects(observe('provider', async () => { calls++; throw error; }), actual => actual === error);
+    assert.equal(calls, 2);
+  }
+});
+
+test('Mod controller observes dispatch rejection identity and durable admission failures', async () => {
+  const phases = [], rejected = [];
+  const telemetry = { async observe(phase, fn) {
+    assert.equal(arguments.length, 2); phases.push(phase);
+    try { return await fn(); } catch (error) { rejected.push([phase, error]); throw error; }
+  } };
+  const result = { output: 'callback-only' }, failure = new Error('dependency failed');
+  let fail = false, dispatches = 0;
+  const service = {
+    dispatchProcessExec() { dispatches++; throw Error('must not dispatch'); }, dispatchCancel() {},
+    async dispatchCodex() { if (fail) throw failure; return { response: { ok: true, result } }; },
+  };
+  const h = harness(), operationStore = createOperationCorrelationStore(h.settings, { telemetry });
+  const controller = createProcessController(service, { telemetry, operationStore });
+  const request = { targetId: 'host-1', method: 'thread.list', params: {} };
+  assert.equal(await controller.codexRpc(request), result);
+  fail = true;
+  await assert.rejects(controller.codexRpc(request), error => error === failure);
+  h.settings.set = async () => { throw failure; };
+  await assert.rejects(controller.executeProcess({ operationId: 'observe-admission', targetId: 'host-1', process: { command: 'true' } }), error => error === failure);
+  assert.equal(dispatches, 0);
+  for (const phase of ['dispatch', 'resolve', 'persist', 'admit']) assert(phases.includes(phase), phase);
+  for (const phase of ['dispatch', 'persist', 'admit']) assert(rejected.some(([p, error]) => p === phase && error === failure), phase);
+});

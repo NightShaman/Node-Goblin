@@ -1,3 +1,4 @@
+import { observer } from './telemetry.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { SAFE_CONTROLLER_ERRORS, SAFE_CONTROLLER_REASONS, controllerError } from './controller-errors.mjs';
 import { registerDesktopTool } from './desktop-tool.mjs';
@@ -263,13 +264,14 @@ function requestDigest(value) {
 }
 
 /** Durable controller-owned correlation. The gateway journal remains authoritative for execution replay. */
-export function createOperationCorrelationStore(settings, { terminalLimit = 256 } = {}) {
+export function createOperationCorrelationStore(settings, { terminalLimit = 256, telemetry } = {}) {
+  const observe = observer(telemetry);
   if (!Number.isInteger(terminalLimit) || terminalLimit < 1) throw new Error('invalid_terminal_limit');
   // Serialize read-modify-write transactions so concurrent operations cannot
   // overwrite one another through the asynchronous host RPC boundary.
   let queue = Promise.resolve();
   const read = async () => {
-    const value = await settings?.get?.(OPERATIONS_NAME, []);
+    const value = await observe('resolve', async () => settings?.get?.(OPERATIONS_NAME, []));
     return Array.isArray(value) ? value : [];
   };
   const transact = (operation) => {
@@ -286,7 +288,7 @@ export function createOperationCorrelationStore(settings, { terminalLimit = 256 
       .reverse().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
     const retained = new Set(terminal.slice(0, terminalLimit));
     records = records.filter((entry) => entry.state !== 'terminal' || retained.has(entry));
-    await settings?.set?.(OPERATIONS_NAME, records);
+    await observe('persist', async () => settings?.set?.(OPERATIONS_NAME, records));
     return record;
   };
   return Object.freeze({
@@ -328,7 +330,7 @@ export function createOperationCorrelationStore(settings, { terminalLimit = 256 
           row.state === 'dispatching' && row.reservation === ticket.reservation);
         if (index < 0) return false;
         records.splice(index, 1);
-        await settings.set(OPERATIONS_NAME, records);
+        await observe('persist', async () => settings.set(OPERATIONS_NAME, records));
         return true;
       });
     },
@@ -397,7 +399,8 @@ export function shellExecResult(request, dispatch) {
 }
 
 /** Adapt the backend's correlated remote request to the existing gateway controller service. */
-export function createProcessController(service, { logger = console, operationStore = null } = {}) {
+export function createProcessController(service, { logger = console, operationStore = null, telemetry } = {}) {
+  const observe = observer(telemetry);
   if (!service || typeof service.dispatchProcessExec !== 'function' || typeof service.dispatchCancel !== 'function') throw new Error('controller_service_invalid');
   async function admissionError(error, ticket, dispatched, terminal) {
     if (terminal) error.operationState = 'terminal';
@@ -419,7 +422,7 @@ export function createProcessController(service, { logger = console, operationSt
         if (service.recoveryClosed?.()) return;
         let result;
         try {
-          const dispatch = safeTelemetryDispatch(await service.recoverOperation(targetId, method, params), 'gateway_terminal_evidence_missing');
+          const dispatch = safeTelemetryDispatch(await observe('recover', async () => service.recoverOperation(targetId, method, params)), 'gateway_terminal_evidence_missing');
           const receipt = dispatch?.response?.result;
           if (dispatch?.response?.ok !== true || receipt?.operationId !== params.operationId || receipt?.replay !== true) continue;
           result = project(dispatch);
@@ -440,7 +443,7 @@ export function createProcessController(service, { logger = console, operationSt
           || record.targetId !== original.targetId || record.kind !== original.kind
           || !['dispatching', 'terminal'].includes(record.state)
           || typeof record.gatewayDigest !== 'string' || !/^[a-f0-9]{64}$/.test(record.gatewayDigest)) return null;
-        const dispatch = await service.lookupOperationReceipt(record.targetId, record.operationId, record.gatewayDigest);
+        const dispatch = await observe('recover', async () => service.lookupOperationReceipt(record.targetId, record.operationId, record.gatewayDigest));
         const receipt = dispatch?.response?.result;
         if (dispatch?.response?.ok !== true || receipt?.operationId !== original.operationId || receipt.replay !== true) return null;
         const outcome = receipt.outcome;
@@ -457,7 +460,7 @@ export function createProcessController(service, { logger = console, operationSt
     },
     async codexRpc({ targetId, method, params, readProtocol }) {
       let dispatch;
-      try { dispatch = await service.dispatchCodex(targetId, method, params, readProtocol); }
+      try { dispatch = await observe('dispatch', async () => service.dispatchCodex(targetId, method, params, readProtocol)); }
       catch (error) {
         if (method.endsWith('.read') && params?.readProof
           && ['gateway_not_connected', 'gateway_disconnected', 'gateway_not_ready', 'outcome_unknown'].includes(error?.code))
@@ -508,13 +511,13 @@ export function createProcessController(service, { logger = console, operationSt
         if (protectedBindingMetadata.length) params.protectedBindingMetadata = protectedBindingMetadata;
         let cancelPromise = null;
         const cancel = () => {
-          if (!cancelPromise) cancelPromise = Promise.resolve(service.dispatchCancel(gatewayId, operationId)).catch((error) => {
+          if (!cancelPromise) cancelPromise = Promise.resolve(observe('dispatch', async () => service.dispatchCancel(gatewayId, operationId))).catch((error) => {
             logger.warn?.('Node Goblin cancellation dispatch failed: cancellation_dispatch_failed');
           });
         };
         abortSignal?.throwIfAborted();
         ticket = null; // An uncertain begin must not claim non-dispatch.
-        ticket = await operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'process', params, originalIdentity);
+        ticket = await observe('admit', async () => operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'process', params, originalIdentity));
         abortSignal?.throwIfAborted();
         // Values exist only in this transient dispatch object. The listener binds
         // them to its authenticated connection and generated request id.
@@ -531,7 +534,7 @@ export function createProcessController(service, { logger = console, operationSt
         };
         recover = () => reconcile(targetId, 'process.exec', params, project, onReconciled);
         let dispatchPromise;
-        try { dispatched = true; dispatchPromise = service.dispatchProcessExec(gatewayId, dispatchParams, request.outputCaller); }
+        try { dispatched = true; dispatchPromise = observe('dispatch', async () => service.dispatchProcessExec(gatewayId, dispatchParams, request.outputCaller)); }
         catch (error) { throw safeTelemetryDispatchError(error); }
         if (abortSignal?.aborted) cancel();
         else abortSignal?.addEventListener('abort', cancel, { once: true });
@@ -567,10 +570,10 @@ export function createProcessController(service, { logger = console, operationSt
         const telemetryConfiguration = normalizePrivateTelemetryConfiguration(request.telemetryConfiguration);
         const params = { operationId, parentRunId: request.parentRunId, toolCallId: request.toolCallId, tool: request.operation?.tool, arguments: { ...(request.operation?.arguments || {}) }, ...(request.traceContext ? { traceContext: cleanTraceContext(request.traceContext) } : {}) };
         let cancelPromise = null;
-        const cancel = () => { if (!cancelPromise) cancelPromise = Promise.resolve(service.dispatchCancel(gatewayId, operationId)).catch((error) => logger.warn?.('Node Goblin cancellation dispatch failed: cancellation_dispatch_failed')); };
+        const cancel = () => { if (!cancelPromise) cancelPromise = Promise.resolve(observe('dispatch', async () => service.dispatchCancel(gatewayId, operationId))).catch((error) => logger.warn?.('Node Goblin cancellation dispatch failed: cancellation_dispatch_failed')); };
         abortSignal?.throwIfAborted();
         ticket = null; // An uncertain begin must not claim non-dispatch.
-        ticket = await operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'filesystem', params, originalIdentity);
+        ticket = await observe('admit', async () => operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'filesystem', params, originalIdentity));
         abortSignal?.throwIfAborted();
         const project = dispatch => {
           if (!dispatch?.response?.ok) throw dispatchError(dispatch?.response, dispatch, operationId, !operationLifecycle);
@@ -582,7 +585,7 @@ export function createProcessController(service, { logger = console, operationSt
         };
         recover = () => reconcile(targetId, 'filesystem.execute', params, project, onReconciled);
         let dispatchPromise;
-        try { dispatched = true; dispatchPromise = service.dispatchFilesystem(gatewayId, { ...params, ...(telemetryConfiguration ? { telemetryConfiguration } : {}) }); }
+        try { dispatched = true; dispatchPromise = observe('dispatch', async () => service.dispatchFilesystem(gatewayId, { ...params, ...(telemetryConfiguration ? { telemetryConfiguration } : {}) })); }
         catch (error) { throw safeTelemetryDispatchError(error); }
         if (abortSignal?.aborted) cancel(); else abortSignal?.addEventListener('abort', cancel, { once: true });
         try {
@@ -969,63 +972,64 @@ function acknowledgeDeletedIdentity(event) {
   return { ok: true };
 }
 
-export async function activate({ agents, api, settings, secrets, logger, processExecution, controllerService, listenerFactory, tools } = {}) {
+export async function activate({ agents, api, settings, secrets, logger, processExecution, controllerService, listenerFactory, tools, telemetry } = {}) {
+  const observe = observer(telemetry);
   if (typeof agents?.onDeleted === 'function') agents.onDeleted(acknowledgeDeletedIdentity);
   else logger?.warn?.('Node Goblin: agents.onDeleted unavailable; lifecycle not registered');
-  const service = controllerService ?? await createControllerService({ settings, secrets, listenerFactory, logger });
-  try { await service.ready?.(); }
+  const service = controllerService ?? await observe('connect', async () => createControllerService({ settings, secrets, listenerFactory, logger }));
+  try { await observe('connect', async () => service.ready?.()); }
   catch (error) {
     try { await service.close(); } catch {}
     throw safeTelemetryDispatchError(error);
   }
   registerDesktopTool(tools, service);
-  const operationStore = createOperationCorrelationStore(settings);
+  const operationStore = createOperationCorrelationStore(settings, { telemetry });
   let unregisterController = processExecution?.registerController ? processExecution.registerController(Object.freeze({
-    ...createProcessController(service, { logger, operationStore }),
+    ...createProcessController(service, { logger, operationStore, telemetry }),
     configureTelemetry: configuration => service.configureTelemetry(configuration),
   })) : null;
   const withdraw = () => { const unregister = unregisterController; unregisterController = null; unregister?.(); };
   const unsubscribe = service.onUnavailable?.(withdraw);
   // Covers failure between the initial readiness await and registration, even
   // when it happened before the health subscription was installed.
-  try { await service.ready?.(); }
+  try { await observe('connect', async () => service.ready?.()); }
   catch (error) { unsubscribe?.(); withdraw(); try { await service.close(); } catch {} throw safeTelemetryDispatchError(error); }
   let cleanupPromise;
   api.get('/targets', async () => ({ ok: true, targets: await storedTargets(settings) }));
   api.post('/targets', async ({ body = {} }) => {
     const targets = await storedTargets(settings); const target = cleanTarget(body);
     if (targets.some((value) => value.id === target.id)) throw problem('api_target_exists', 409);
-    targets.push(target); await settings.set(SETTINGS_NAME, targets);
+    targets.push(target); await observe('persist', async () => settings.set(SETTINGS_NAME, targets));
     return { status: 201, body: { ok: true, target } };
   });
   api.put('/targets/:id', async ({ params, body = {} }) => {
     const targets = await storedTargets(settings); const index = findTarget(targets, params.id); const target = cleanTarget(body);
     if (target.id !== params.id) throw problem('target_id_immutable');
-    targets[index] = target; await settings.set(SETTINGS_NAME, targets); return { ok: true, target };
+    targets[index] = target; await observe('persist', async () => settings.set(SETTINGS_NAME, targets)); return { ok: true, target };
   });
-  api.delete('/targets/:id', async ({ params }) => { const targets = await storedTargets(settings); targets.splice(findTarget(targets, params.id), 1); await settings.set(SETTINGS_NAME, targets); return { ok: true }; });
+  api.delete('/targets/:id', async ({ params }) => { const targets = await storedTargets(settings); targets.splice(findTarget(targets, params.id), 1); await observe('persist', async () => settings.set(SETTINGS_NAME, targets)); return { ok: true }; });
 
   api.get('/controller', () => ({ ok: true, controller: service.state() }));
   api.put('/controller', async ({ body = {} }) => {
     const controller = cleanControllerConfig(body);
-    await settings.set(CONTROLLER_SETTINGS_NAME, controller);
+    await observe('persist', async () => settings.set(CONTROLLER_SETTINGS_NAME, controller));
     return { ok: true, controller, restartRequired: true };
   });
   api.put('/controller/tls', async ({ body = {} }) => {
     const key = String(body.key ?? ''); const cert = String(body.cert ?? '');
     if (!key.trim() || !cert.trim()) throw problem('controller_tls_credentials_required');
-    await secrets.set('controller.tls.key', key); await secrets.set('controller.tls.cert', cert); await settings.set(TLS_METADATA_NAME, { source: 'configured' });
-    if (body.ca == null || body.ca === '') await secrets.clear?.('controller.tls.ca');
-    else await secrets.set('controller.tls.ca', String(body.ca));
+    await observe('persist', async () => secrets.set('controller.tls.key', key)); await observe('persist', async () => secrets.set('controller.tls.cert', cert)); await observe('persist', async () => settings.set(TLS_METADATA_NAME, { source: 'configured' }));
+    if (body.ca == null || body.ca === '') await observe('persist', async () => secrets.clear?.('controller.tls.ca'));
+    else await observe('persist', async () => secrets.set('controller.tls.ca', String(body.ca)));
     return { ok: true, restartRequired: true, warning: 'TLS replacement changes certificate pins; existing key-paired hosts may require verified unpair/re-pair. The controller cannot diagnose a remote pin mismatch.' };
   });
   api.delete('/controller/tls', async () => {
-    await secrets.clear?.('controller.tls.key'); await secrets.clear?.('controller.tls.cert'); await secrets.clear?.('controller.tls.ca'); await settings.delete?.(TLS_METADATA_NAME);
+    await observe('persist', async () => secrets.clear?.('controller.tls.key')); await observe('persist', async () => secrets.clear?.('controller.tls.cert')); await observe('persist', async () => secrets.clear?.('controller.tls.ca')); await observe('persist', async () => settings.delete?.(TLS_METADATA_NAME));
     return { ok: true, restartRequired: true, warning: 'TLS replacement changes certificate pins; existing key-paired hosts may require verified unpair/re-pair. The controller cannot diagnose a remote pin mismatch.' };
   });
   api.get('/pairings', async ({ query } = {}) => ({ ok: true, pairings: query?.actions === '1' ? await service.settingsRows('pending') : await service.listPendingPairings?.() ?? [] }));
-  api.post('/pairings/:gatewayId/approve', async ({ params, query }) => ({ ok: true, pairing: await service.approvePairing(cleanId(params.gatewayId), query?.actionKey) }));
-  api.post('/pairings/:gatewayId/reject', async ({ params, query }) => ({ ok: true, pairing: await service.rejectPairing(cleanId(params.gatewayId), query?.actionKey) }));
+  api.post('/pairings/:gatewayId/approve', async ({ params, query }) => ({ ok: true, pairing: await observe('authorize', async () => service.approvePairing(cleanId(params.gatewayId), query?.actionKey)) }));
+  api.post('/pairings/:gatewayId/reject', async ({ params, query }) => ({ ok: true, pairing: await observe('authorize', async () => service.rejectPairing(cleanId(params.gatewayId), query?.actionKey)) }));
   api.get('/gateway-trust', async ({ query } = {}) => ({ ok: true, gateways: query?.actions === '1' ? await service.settingsRows('trusted') : await configuredGatewayIdentities(settings, secrets) }));
   api.put('/gateway-trust/:gatewayId', async ({ params, query, body = {} }) => {
     const identity = cleanGatewayIdentity(body, params.gatewayId);
@@ -1035,14 +1039,14 @@ export async function activate({ agents, api, settings, secrets, logger, process
     }
     const secret = String(body.secret ?? '');
     if (!secret.trim()) throw problem('gateway_secret_required');
-    await service.setGatewayTrust(identity, secret, query?.actionKey);
+    await observe('authorize', async () => service.setGatewayTrust(identity, secret, query?.actionKey));
     return { ok: true, gateway: { ...identity, status: 'approved', approved: true, revoked: false, trusted: true, method: 'hmac' }, restartRequired: true };
   });
   api.delete('/gateway-trust/:gatewayId', async ({ params, query }) => {
     const gatewayId = cleanId(params.gatewayId);
     const current = await configuredGatewayIdentities(settings, secrets);
     const existing = current.find((entry) => entry.gatewayId === gatewayId);
-    await service.revokeGateway(gatewayId, query?.actionKey);
+    await observe('authorize', async () => service.revokeGateway(gatewayId, query?.actionKey));
     return { ok: true, gateway: { gatewayId, controllerId: existing?.controllerId || 'controller', status: 'revoked', approved: false, revoked: true, trusted: false, method: existing?.method || null }, restartRequired: true };
   });
   api.get('/gateways', () => ({ ok: true, gateways: service.listGateways?.() ?? service.listLiveGateways() }));
@@ -1061,12 +1065,12 @@ export async function activate({ agents, api, settings, secrets, logger, process
     // This public route cannot select a Core run's private exporter.
     const { telemetryConfiguration: ignoredTelemetryConfiguration, ...publicBody } = body;
     const dispatchBody = { ...publicBody, ...process, operationId, ...(traceContext ? { traceContext } : {}) };
-    try { return { ok: true, operationId, dispatch: await service.dispatchProcessExec(params.gatewayId, dispatchBody) }; }
+    try { return { ok: true, operationId, dispatch: await observe('dispatch', async () => service.dispatchProcessExec(params.gatewayId, dispatchBody)) }; }
     catch (error) { throw serviceError(error); }
   });
   api.post('/gateways/:gatewayId/operations/:operationId/cancel', async ({ params }) => {
     if (!OPERATION_ID.test(params.operationId)) throw problem('operation_id_invalid');
-    try { return { ok: true, operationId: params.operationId, dispatch: await service.dispatchCancel(params.gatewayId, params.operationId) }; }
+    try { return { ok: true, operationId: params.operationId, dispatch: await observe('dispatch', async () => service.dispatchCancel(params.gatewayId, params.operationId)) }; }
     catch (error) { throw serviceError(error); }
   });
   return Object.freeze({
