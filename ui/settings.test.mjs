@@ -169,7 +169,7 @@ test('controller listener and TLS fields, status, and actions remain available',
   const [listener, tls] = controller.items[0].formGroups;
   assert.deepEqual(listener.actions.map(action => action.id), ['save-controller']);
   assert.deepEqual(tls.actions.map(action => action.id), ['save-tls', 'clear-tls']);
-  assert.ok([...listener.actions, ...tls.actions].every(action => action.confirm && !action.fieldEffect));
+  assert.ok([...listener.actions, ...tls.actions].every(action => action.confirm));
   assert.deepEqual(listener.fields.map(({ id, control, value }) => ({ id, control, value })), [
     { id: 'enabled', control: 'boolean', value: 'true' },
     { id: 'bind-host', control: 'text', value: '0.0.0.0' },
@@ -249,6 +249,26 @@ const assignmentGroups = async (agent, gateways, live = []) => (await createSett
   api: async path => path === '/gateway-trust?actions=1' ? { gateways } : path === '/gateways' ? { gateways: live } : {},
 })).sections.find(section => section.id === 'assignments').items[0];
 const agentWithExecution = (targets, id = 'default') => ({ id: 'smatchet.main', executionTargets: targets, defaultExecutionTargetId: id });
+
+test('each editable scope declares one host save; commands do not accept unrelated drafts', async () => {
+  const context = settingsContext([{ gatewayId: 'Hatchet', actionKey: key, approved: true }]);
+  context.agents.push(agentWithExecution([localExecution, windowsExecution], windowsExecution.id));
+  const { sections } = await createSettingsContribution(context);
+  const scopes = sections.flatMap(section => [section, ...(section.items || []).flatMap(item => [item, ...(item.formGroups || [])])]);
+  const saves = scopes.filter(scope => scope.fields?.length).map(scope => {
+    const primary = scope.actions.filter(action => action.tone === 'primary' && action.fieldEffect !== 'preserve');
+    assert.equal(primary.length, 1, scope.id);
+    for (const action of scope.actions.filter(action => action !== primary[0])) {
+      assert.equal(action.fieldEffect, 'preserve', action.id);
+    }
+    return primary[0];
+  });
+  assert.deepEqual(saves.map(action => action.id.split(':')[0]), [
+    'save-controller', 'save-tls', 'enroll-gateway', 'rotate-gateway', 'save-assignment',
+    'execution-save', 'execution-save', 'execution-add',
+  ]);
+  assert.deepEqual(saves.filter(action => action.fieldEffect === 'reset').map(action => action.id.split(':')[0]), ['enroll-gateway', 'execution-add']);
+});
 
 test('multi-host inventory shows the real default, preserves offline/foreign assignments, and offers only unassigned configured hosts', async () => {
   const item = await assignmentGroups(agentWithExecution([localExecution, windowsExecution, foreignExecution], windowsExecution.id), [

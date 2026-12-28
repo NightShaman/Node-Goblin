@@ -38,7 +38,7 @@ export const settingsContribution = Object.freeze({
     {
       id: 'gateways',
       label: 'Gateways',
-      description: 'Enroll or replace credentials for legacy HMAC gateways using the form. Ed25519 gateway identities are key-paired and cannot use shared-secret replacement. Saved gateways and revoke actions are on the right. Trust changes require a Burrow restart.',
+      description: 'Enroll or replace credentials for legacy HMAC gateways using the form. Ed25519 gateway identities are key-paired and cannot use shared-secret replacement. Find saved gateways and revoke actions in the inventory. Trust changes require a Burrow restart.',
       layout: 'form-inventory',
       items: Object.freeze([]),
     },
@@ -117,7 +117,7 @@ export async function createSettingsContribution(context) {
         ],
         actions: [
           { id: 'save-tls', label: 'Save TLS', tone: 'primary', confirm: 'Replace TLS credentials? Certificate pins change; key-paired hosts may need verified unpair/re-pair. Credentials will not be shown again.' },
-          { id: 'clear-tls', label: 'Clear TLS', tone: 'danger', confirm: 'Clear TLS credentials? Restart regenerates the certificate; key-paired hosts may need verified unpair/re-pair. The controller cannot diagnose remote pin mismatches.' },
+          { id: 'clear-tls', label: 'Clear TLS', tone: 'danger', fieldEffect: 'preserve', confirm: 'Clear TLS credentials? Restart regenerates the certificate; key-paired hosts may need verified unpair/re-pair. The controller cannot diagnose remote pin mismatches.' },
         ],
       },
     ] }],
@@ -157,7 +157,7 @@ export async function createSettingsContribution(context) {
           { id: `rotate-gateway:${key}`, label: 'Save legacy HMAC secret', tone: 'primary', confirm: `Replace legacy HMAC credentials for ${item.gatewayId}? Update the gateway to match and restart Burrow.` },
         ]),
         ...(revoked ? [] : [
-          { id: `revoke-gateway:${key}`, label: 'Revoke', tone: 'danger', confirm: `Revoke ${item.gatewayId}? It will no longer be allowed to execute after Burrow restarts.` },
+          { id: `revoke-gateway:${key}`, label: 'Revoke', tone: 'danger', fieldEffect: 'preserve', confirm: `Revoke ${item.gatewayId}? It will no longer be allowed to execute after Burrow restarts.` },
         ]),
       ],
     };
@@ -168,7 +168,7 @@ export async function createSettingsContribution(context) {
       { id: 'enroll-gateway-id', label: 'Gateway ID', control: 'text', description: 'For a legacy HMAC gateway. Ed25519 gateways use key pairing instead.' },
       { id: 'enroll-controller-id', label: 'Controller ID', control: 'text', value: 'controller' },
       { id: 'enroll-secret', label: 'Legacy HMAC enrollment secret', control: 'password', description: 'Legacy HMAC only; one-time input that is never displayed after submission.' },
-    ], actions: [{ id: 'enroll-gateway', label: 'Enroll legacy HMAC gateway', tone: 'primary', confirm: 'Enroll this legacy HMAC gateway? Update the gateway to match and restart Burrow.' }], items: gatewayItems } : section.id === 'assignments' ? { ...section, items: assignmentItems } : section),
+    ], actions: [{ id: 'enroll-gateway', label: 'Enroll legacy HMAC gateway', tone: 'primary', fieldEffect: 'reset', confirm: 'Enroll this legacy HMAC gateway? Update the gateway to match and restart Burrow.' }], items: gatewayItems } : section.id === 'assignments' ? { ...section, items: assignmentItems } : section),
   };
 }
 
