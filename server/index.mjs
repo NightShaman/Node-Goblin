@@ -458,9 +458,9 @@ export function createProcessController(service, { logger = console, operationSt
       if (typeof service.listHosts !== 'function') throw problem('remote_host_listing_unsupported');
       return service.listHosts();
     },
-    async codexRpc({ targetId, method, params, readProtocol }) {
+    async codexRpc({ targetId, method, params, readProtocol, continuousReader }) {
       let dispatch;
-      try { dispatch = await observe('dispatch', async () => service.dispatchCodex(targetId, method, params, readProtocol)); }
+      try { dispatch = await observe('dispatch', async () => service.dispatchCodex(targetId, method, params, readProtocol, continuousReader)); }
       catch (error) {
         if (method.endsWith('.read') && params?.readProof
           && ['gateway_not_connected', 'gateway_disconnected', 'gateway_not_ready', 'outcome_unknown'].includes(error?.code))
@@ -892,9 +892,9 @@ export async function createControllerService({ settings, secrets, listenerFacto
       : records.map(({ gatewayId }) => ({ gatewayId, status: 'disconnected', connected: false, connectedAt: null, lastSeenAt: null, activeOperations: [], name: null, version: null, protocolVersion: null })),
     listOperationActivity: (options) => listener?.listOperationActivity?.(options) ?? [],
     snapshotOperationActivity: () => listener?.snapshotOperationActivity?.() ?? { available: false, maxEntries: null, operations: [] },
-    async dispatchCodex(gatewayId, method, params, readProtocol) {
+    async dispatchCodex(gatewayId, method, params, readProtocol, continuousReader) {
       if (!listening) throw Object.assign(controllerError(startError || 'controller_not_running', startReason), { operationState: 'not-started' });
-      return listener.dispatchCodex(gatewayId, method, params, readProtocol);
+      return listener.dispatchCodex(gatewayId, method, params, readProtocol, continuousReader);
     },
     async dispatchDesktop(gatewayId, params) {
       if (!listening) throw Object.assign(controllerError(startError || 'controller_not_running', startReason), { operationState: 'not-started' });

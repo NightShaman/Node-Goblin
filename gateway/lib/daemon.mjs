@@ -52,7 +52,7 @@ export class GatewayDaemon {
     const params = message.params && typeof message.params === 'object' ? message.params : {};
     if (isPrivateProcessMethod(method)) {
       try {
-        const result = await this.codex.handle(method, params, this.secureTransportContext, message.readProtocol);
+        const result = await this.codex.handle(method, params, this.secureTransportContext, message.readProtocol, message.continuousReader);
         send({ type: 'response', requestId: message.id ?? null, ok: true, result });
       } catch (error) { this.sendProtocolError(message.id ?? null, error instanceof AntigravityError ? error.message : 'codex_transport_failed', {}, send); }
       return;

@@ -172,6 +172,10 @@ function terminateTree(entry, signal = 'SIGTERM') {
 // telemetry or raw diagnostics. Gemini returns bounded redacted diagnostic text
 // only through this private authenticated RPC, never public evidence.
 const READ_LEASE_MS = 60_000;
+// Allow the default Core open RPC timeout, or a full preceding ACK retry
+// window, before charging the next read's own retry budget.
+const OPEN_READER_MS = 300_000 + READ_LEASE_MS;
+const NEXT_READER_MS = READ_LEASE_MS + READ_LEASE_MS;
 const MAX_FINAL_ACKS = 256;
 
 export class CodexProcesses {
@@ -180,7 +184,7 @@ export class CodexProcesses {
   constructor({ executable = () => codexExecutable(), claudeExecutable: resolveClaude = () => claudeExecutable(), geminiExecutable: resolveGemini = () => geminiExecutable(), stateDir, spawnProcess = spawn } = {}) {
     this.executable = executable; this.claudeExecutable = resolveClaude; this.geminiExecutable = resolveGemini; this.spawnProcess = spawnProcess; this.stateDir = stateDir; this.sessions = new Map(); this.activeAntigravityProfiles = new Set();
   }
-  async handle(method, params, owner, readProtocol) {
+  async handle(method, params, owner, readProtocol, continuousReader) {
     if (!owner?.connectionId) throw new Error('codex_authenticated_transport_required');
     if (!isPrivateProcessMethod(method)) throw new Error('codex_method_invalid');
     const [runtime, action] = method.split('.');
@@ -265,8 +269,9 @@ export class CodexProcesses {
       }); } catch (error) { if (!agy) throw error; removeAntigravityCredential(profile); this.activeAntigravityProfiles.delete(params.profileKey); throw new AntigravityError('antigravity_cli_spawn_failed'); }
       entry = { child, identity: process.platform === 'linux' ? linuxProcess(child.pid)?.start : null, runtime, owner: owner.connectionId, profile, profileKey: params.profileKey, data: '', unread: 0, paused: false, done: false };
       if (recoverable) Object.assign(entry, { proof: `${owner.nativePairingId}.${randomUUID()}`,
-        pairing: owner.nativePairingId, transport: owner.nativeTransport, gatewayId: owner.gatewayId, sequence: 1 });
+        pairing: owner.nativePairingId, transport: owner.nativeTransport, gatewayId: owner.gatewayId, continuousReader: continuousReader === true, sequence: 1 });
       this.sessions.set(id, entry);
+      if (entry.continuousReader) this.arm(id, entry, OPEN_READER_MS);
       const destroy = () => { if (this.sessions.get(id) === entry) this.destroy(id); };
       const stdoutDecoder = new StringDecoder('utf8');
       const append = data => {
@@ -322,7 +327,8 @@ export class CodexProcesses {
         entry.done = true; entry.exitCode = code; entry.signal = signal;
         this.arm(id, entry);
       });
-      return { operationId: id, ...(entry.proof ? { readProtocol: 1, readProof: entry.proof } : {}) };
+      return { operationId: id, ...(entry.proof ? { readProtocol: 1, readProof: entry.proof } : {}),
+        ...(entry.continuousReader ? { continuousReader: true } : {}) };
     }
     if (!entry) {
       if (action === 'close') return { operationId: id, closed: true };
@@ -358,10 +364,14 @@ export class CodexProcesses {
             this.rememberFinalAck(entry, result);
           }
           this.release(entry, data);
+          if (entry.continuousReader && !done && !entry.timer) this.arm(id, entry, NEXT_READER_MS);
           return result;
         }
         if (entry.pending) return entry.pending;
-        this.arm(id, entry);
+        // Only a fresh page can replace a next-read deadline. Never move
+        // an existing pressure, detach or exit deadline later.
+        const fresh = entry.continuousReader && !entry.paused && !entry.detached && !entry.done;
+        this.arm(id, entry, READ_LEASE_MS, fresh);
       }
       // Character bound is below frame byte bound even for four-byte UTF-8.
       let end = Math.min(entry.data.length, 32 * 1024);
@@ -391,11 +401,13 @@ export class CodexProcesses {
     }
     throw new Error('codex_method_invalid');
   }
-  arm(id, entry) {
+  arm(id, entry, duration = READ_LEASE_MS, replace = false) {
     // Pressure, an unaccepted read, exit and detachment share the earliest lease.
-    if (entry.timer) return;
-    entry.expires = Date.now() + READ_LEASE_MS;
-    entry.timer = setTimeout(() => { if (this.sessions.get(id) === entry) this.destroy(id); }, READ_LEASE_MS);
+    const expires = Date.now() + duration;
+    if (!replace && entry.timer && entry.expires <= expires) return;
+    clearTimeout(entry.timer);
+    entry.expires = expires;
+    entry.timer = setTimeout(() => { if (this.sessions.get(id) === entry) this.destroy(id); }, duration);
     entry.timer.unref?.();
   }
   release(entry, data) {

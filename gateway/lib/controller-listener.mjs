@@ -240,7 +240,7 @@ class GatewayConnection extends EventEmitter {
     }
   }
 
-  dispatch(method, params = {}, timeoutMs = 0, readProtocol) {
+  dispatch(method, params = {}, timeoutMs = 0, readProtocol, continuousReader) {
     if (this.state !== 'ready') return Promise.reject(Object.assign(new Error('gateway_not_ready'), { code: 'gateway_not_ready', operationState: 'not-started' }));
     const requestId = crypto.randomUUID();
     const entry = { requestId, method, operationId: optionalText(params.operationId, 256), startedAt: new Date().toISOString(), accepted: null, events: [], resolve: null, reject: null };
@@ -268,7 +268,8 @@ class GatewayConnection extends EventEmitter {
         connectionId: this.connectionId,
       },
     } : params;
-    this.send({ id: requestId, method, params: boundParams, ...(readProtocol === 1 ? { readProtocol } : {}) });
+    this.send({ id: requestId, method, params: boundParams, ...(readProtocol === 1 ? { readProtocol } : {}),
+      ...(readProtocol === 1 && continuousReader === true && method.endsWith('.open') ? { continuousReader: true } : {}) });
     return promise;
   }
 
@@ -521,13 +522,13 @@ export class GatewayControllerListener extends EventEmitter {
     return response.result;
   }
 
-  dispatchCodex(gatewayId, method, params = {}, readProtocol) {
+  dispatchCodex(gatewayId, method, params = {}, readProtocol, continuousReader) {
     if (!isPrivateProcessMethod(method)) throw new Error('codex_method_invalid');
     const connection = this.liveGateway(gatewayId);
     if (!connection) throw Object.assign(new Error('gateway_not_connected'), { code: 'gateway_not_connected' });
     if (params.readProof != null && (typeof params.readProof !== 'string' || !method.endsWith('.read')
       || !params.readProof.startsWith(`${this.nativePairingId(gatewayId)}.`))) throw new Error('codex_pairing_invalid');
-    return connection.dispatch(method, params, params.readProof ? 3000 : 0, readProtocol);
+    return connection.dispatch(method, params, params.readProof ? 3000 : 0, readProtocol, continuousReader);
   }
 
   async dispatchDesktop(gatewayId, params) {
