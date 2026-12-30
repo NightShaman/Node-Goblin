@@ -4,7 +4,7 @@
 
 Node Goblin supplies declarative settings data and action handlers. BURROW renders the controls. The mod does not ship a standalone web server or a standalone settings application.
 
-Use **Save changes** or **Discard** in the editor you changed. The listener, TLS credentials, gateway enrollment, credential replacement and each host workspace have independent drafts. **Clear TLS**, **Revoke**, **Make default** and **Remove host** are separate commands.
+The listener, TLS credentials, gateway enrollment, credential replacement and each host workspace have independent drafts. Matching Public 2026.12.30 Core and Mod builds use the shared Settings category-bar **Save changes** and **Discard**. Dirty sections remain mounted across subsection/category navigation. Save attempts independent pending scopes serially, preserving confirmed writes and remaining failures. Destructive editor replacement and leaving Settings use Save/Discard/Stay. Older compatible hosts retain local controls. **Clear TLS**, **Revoke**, **Make default** and **Remove host** are separate commands.
 
 | Section | Purpose | Important behavior |
 | --- | --- | --- |
